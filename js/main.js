@@ -3031,6 +3031,15 @@ vec4 textureDepth(vec2 coord)
     return texture2D(displacementMap, c);
 }
 
+// Depth is stored as 16 bits split across R (high byte) and G (low byte):
+// v16 = R*256 + G, normalised back to 0..1.  R alone is still the coarse
+// 8-bit map, so older assets keep working.
+float textureDepth16(vec2 coord)
+{
+    vec4 d = textureDepth(coord);
+    return (d.r * 256.0 + d.g) / 257.0;
+}
+
 vec4 normal(vec2 coord)
 {
     float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
@@ -3038,10 +3047,10 @@ vec4 normal(vec2 coord)
     vec2 lineH = vec2(0.0, 0.0005 * fit * zoom);
 
 
-    float leftD = textureDepth(coord - lineW).r;
-    float rightD = textureDepth(coord + lineW).r;
-    float upD = textureDepth(coord - lineH).r;
-    float downD = textureDepth(coord + lineH).r;
+    float leftD = textureDepth16(coord - lineW);
+    float rightD = textureDepth16(coord + lineW);
+    float upD = textureDepth16(coord - lineH);
+    float downD = textureDepth16(coord + lineH);
 
     if (textureDiffuseNoBg(coord)[3] < 1.0)
     {
@@ -3104,7 +3113,7 @@ void main(void)
         if (float(i) >= steps) break;
         vec2 vpos = pos + vector[1] - float(i) * vstep;
         dpos = 1.0 - float(i) * dstep;
-        float depth = textureDepth(vpos).r;
+        float depth = textureDepth16(vpos);
 
         // Transparent pixels carry no surface.  Treat them as empty space so
         // the ray passes through the layer silhouette instead of stretching
