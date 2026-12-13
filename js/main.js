@@ -458,7 +458,7 @@
 
     let needUpdateReverseMapBuffer = true;
 
-    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, pomAlpha: 0 });
+    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, pomAlpha: 2 });
     PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, pomAlpha: 0 });
     PIXI.DepthPerspectiveFilter.apply = function (filterManager, input, output) {
       this.uniforms.dimensions = {};
@@ -760,7 +760,7 @@
         alphaOnly: 1,
         displayMode: 2,
         pomMode: 0,
-        pomAlpha: 0,
+        pomAlpha: 2,
         pan: [0, 0],
         zoom: 1,
         offset: [0, 0],
@@ -792,8 +792,8 @@
         this.uniforms.focus = g.focus;
         this.uniforms.quality = g.quality || 1.0;
         this.uniforms.displayMode = g.displayMode;
-        this.uniforms.pomMode = g.pomMode || 0;
-        this.uniforms.pomAlpha = g.pomAlpha || 0;
+        this.uniforms.pomMode = g.pomMode !== undefined ? g.pomMode : 0;
+        this.uniforms.pomAlpha = g.pomAlpha !== undefined ? g.pomAlpha : 2;
 
         this.uniforms.alphaOnly = 1;
         this.uniforms.jiggleMapMode = 0;
@@ -2319,16 +2319,18 @@
           document.getElementById('mask-edit-button-' + maskEditingIdLast).click();
         }
       } else if (key.key === 'p') {
-        // Cycle POM mode: 0=default(3.0x), 1=original(1.5x), 2=6.0x
+        // Cycle POM refinement: 0=default (3.0x), 1=legacy 1.5x, 2=clean (secant)
         const modes = [0, 1, 2];
         const u = window.displacementFilter.uniforms;
         const idx = modes.indexOf(u.pomMode);
         u.pomMode = modes[(idx + 1) % modes.length];
         updatePOMIndicator();
       } else if (key.key === 'P') {
-        // Toggle alpha-aware ray marching
+        // Cycle alpha/cliff handling: 2=cliff-reject, 1=alpha-only, 0=off
+        const alphas = [2, 1, 0];
         const u = window.displacementFilter.uniforms;
-        u.pomAlpha = u.pomAlpha === 1 ? 0 : 1;
+        const idx = alphas.indexOf(u.pomAlpha);
+        u.pomAlpha = alphas[(idx + 1) % alphas.length];
         updatePOMIndicator();
       } else if (key.key === ',' && strokes.length != 0 && !isDrawing) {
         redoList.push(strokes.pop());
@@ -2371,10 +2373,17 @@
       const u = window.displacementFilter.uniforms;
       const modeNames = {
         0: 'default (3.0x)',
-        1: 'original (1.5x)',
-        2: '6.0x'
+        1: 'legacy 1.5x',
+        2: 'clean'
       };
-      pomIndicator.innerText = 'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ')  |  pomAlpha: ' + u.pomAlpha;
+      const alphaNames = {
+        0: 'off',
+        1: 'alpha-only',
+        2: 'cliff-reject'
+      };
+      pomIndicator.innerText =
+        'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ')  |  ' +
+        'pomAlpha: ' + u.pomAlpha + ' (' + (alphaNames[u.pomAlpha] || '?') + ')';
       pomIndicator.style.visibility = 'visible';
       // Auto-hide after 2 seconds
       if (updatePOMIndicator._timer) clearTimeout(updatePOMIndicator._timer);
@@ -2903,17 +2912,21 @@ void main(void)
 `;
 
   let displacementFrag =
-    `precision mediump float;
+    `#ifdef GL_FRAGMENT_PRECISION_HIGH
+precision highp float;
+#else
+precision mediump float;
+#endif
 uniform vec2 offset;
 uniform vec2 pan;
 uniform float zoom;
 uniform int displayMode;
 
-// TEMP debug: 0 = original interpolation, 1 = lower-depth bracket,
-// 2 = always the last in-front sample, 3 = always the hit sample.
+// POM refinement: 0 = default 3.0x overshoot, 1 = legacy 1.5x overshoot,
+// 2 = secant + internal-cliff back-side.
 uniform int pomMode;
-// TEMP debug: when 1, transparent colour pixels are treated as empty space
-// (depth 0) so the ray does not stop on the layer silhouette.
+// Alpha/cliff handling: 0 = off (raw heightfield), 1 = transparent pixels
+// treated as depth 0, 2 = alpha-aware + reject silhouette cliff entries.
 uniform int pomAlpha;
 
 // 0 = replace transparent pixels with the purple editor backdrop (legacy
@@ -3024,10 +3037,10 @@ vec4 textureDepth(vec2 coord)
     c += 0.5;                   // Unnormalize
 
 
-    // if (c[0] <= 0.0 || c[0] >= 1.0 || c[1] <= 0.0 || c[1] >= 1.0)
-    // {
-    //     return vec4(0.0, 0.0, 0.0, 0.0);
-    // }
+    if (c[0] <= 0.0 || c[0] >= 1.0 || c[1] <= 0.0 || c[1] >= 1.0)
+    {
+        return vec4(0.0, 0.0, 0.0, 0.0);
+    }
     return texture2D(displacementMap, c);
 }
 
@@ -3040,24 +3053,38 @@ float textureDepth16(vec2 coord)
     return (d.r * 256.0 + d.g) / 257.0;
 }
 
+float sampleNormalDepth(vec2 coord, float fallback)
+{
+    if (textureDiffuseNoBg(coord).a < 0.5)
+    {
+        return fallback;
+    }
+    float d = textureDepth16(coord);
+    if (d <= 0.001 || abs(d - fallback) > 0.015)
+    {
+        return fallback;
+    }
+    return d;
+}
+
 vec4 normal(vec2 coord)
 {
-    float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
-    vec2 lineW = vec2(0.0005 * fit * zoom, 0.0);
-    vec2 lineH = vec2(0.0, 0.0005 * fit * zoom);
-
-
-    float leftD = textureDepth16(coord - lineW);
-    float rightD = textureDepth16(coord + lineW);
-    float upD = textureDepth16(coord - lineH);
-    float downD = textureDepth16(coord + lineH);
-
     if (textureDiffuseNoBg(coord)[3] < 1.0)
     {
         return vec4(0.5, 0.5, 1.0, 1.0);
     }
 
-    return vec4(0.5, 0.5, 1.0, 1.0) + vec4(leftD - rightD, upD - downD, 0.0, 0.0) * 100.0  ;
+    float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
+    vec2 lineW = vec2(0.0005 * fit * zoom, 0.0);
+    vec2 lineH = vec2(0.0, 0.0005 * fit * zoom);
+
+    float centerD = textureDepth16(coord);
+    float leftD = sampleNormalDepth(coord - lineW, centerD);
+    float rightD = sampleNormalDepth(coord + lineW, centerD);
+    float upD = sampleNormalDepth(coord - lineH, centerD);
+    float downD = sampleNormalDepth(coord + lineH, centerD);
+
+    return vec4(0.5, 0.5, 1.0, 1.0) + vec4(leftD - rightD, upD - downD, 0.0, 0.0) * 100.0;
 }
 
 vec4 normalMixed(vec2 coord)
@@ -3073,11 +3100,23 @@ const float dmax = 1.0;
 // 10 * 1.1
 #define MAXZOOM 11.0
 
-#define MAXSTEPS 1000.0
+#define MAXSTEPS 600.0
 
 
 float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
-float steps = min(1000.0, max(MAXSTEPS *length(offset  / fit), 30.0)) * quality;
+float steps = min(600.0, max(MAXSTEPS *length(offset  / fit), 30.0)) * quality;
+
+float samplePomDepth(vec2 p)
+{
+    // Only treat truly transparent pixels (alpha == 0) as empty space; keeping
+    // semi-transparent anti-aliased edge pixels (0 < a < 0.5) at their depth
+    // prevents them from detaching and rendering as a flat outline at depth 0.
+    if (pomAlpha >= 1 && textureDiffuseNoBg(p).a <= 0.004)
+    {
+        return dmin;
+    }
+    return clamp(textureDepth16(p), dmin, dmax);
+}
 
 void main(void)
 {
@@ -3095,15 +3134,18 @@ void main(void)
     float dstep = 1.0 / (steps - 1.0);
     vec2 vstep = (vector[1] - vector[0]) / vec2((steps - 1.0));
 
-    vec2 posSumLast = vec2(0.0);
-    vec2 posSum = vec2(0.0);
+    vec2 posSumLast = pos + vector[1];
+    vec2 posSum = posSumLast;
 
     float weigth = 1.0;
-    float dpos;
-    float dposLast;
+    float dpos = 1.0;
+    float dposLast = 1.0;
 
     float depthLast = dmin;
     float depthHit = dmin;
+    bool hit = false;
+    bool wasAbove = true;
+    float cliffThickness = dstep * 1.5;
 
     // GLSL ES 1.00 requires a constant loop bound.  Use MAXSTEPS (1000) and
     // break early once the ray has marched the computed number of steps or
@@ -3113,44 +3155,76 @@ void main(void)
         if (float(i) >= steps) break;
         vec2 vpos = pos + vector[1] - float(i) * vstep;
         dpos = 1.0 - float(i) * dstep;
-        float depth = textureDepth16(vpos);
-
-        // Transparent pixels carry no surface.  Treat them as empty space so
-        // the ray passes through the layer silhouette instead of stretching
-        // edge texels across the background.
-        if (pomAlpha == 1 && textureDiffuseNoBg(vpos).a < 0.5)
-        {
-            depth = dmin;
-        }
-
-        depth = clamp(depth, dmin, dmax);
+        float depth = samplePomDepth(vpos);
 
         if (dpos > depth)
         {
+            wasAbove = true;
             posSumLast = vpos;
             depthLast = depth;
             dposLast = dpos;
         }
-        else
+        else if (wasAbove)
         {
+            // When pomAlpha == 2, reject vertical silhouette cliffs entered
+            // from transparent space below the foreground surface so the 1 px
+            // outline does not smear across the background.
+            if (pomAlpha == 2 && depthLast <= 0.001 && (depth - dpos) > cliffThickness)
+            {
+                wasAbove = false;
+                continue;
+            }
             posSum = vpos;
             depthHit = depth;
             weigth = (depth - dposLast) / dstep;
+            hit = true;
             break;
         }
     };
 
+    // Never draw a miss or a hit on the depth == 0 background floor (prevents
+    // stray semi-transparent outline pixels from appearing flattened at z = 0).
+    if ((!hit || (pomAlpha >= 1 && depthHit <= 0.001)) && displayMode != 3)
+    {
+        if (alphaOnly == 1)
+        {
+            gl_FragColor = vec4(0.0);
+        }
+        else
+        {
+            gl_FragColor = vec4(0.5, 0.5, 1.0, 1.0);
+        }
+        return;
+    }
+
     vec2 coord;
-    // POM modes: overshoot factors for the original interpolation.
-    // 0 = default, 3.0x overshoot
-    // 1 = original behavior, 1.5x overshoot
-    // 2 = 6.0x overshoot
-    float maxOvershoot;
-    if (pomMode == 0) maxOvershoot = 3.0;
-    else if (pomMode == 1) maxOvershoot = 1.5;
-    else maxOvershoot = 6.0;
-    float overshoot = clamp(weigth * 0.5 + 0.5, 0.0, maxOvershoot);
-    coord = (posSum - posSumLast) * -overshoot + posSum;
+    if (pomMode == 2)
+    {
+        if (depthLast > 0.001 && (depthHit - dpos) > dstep * 2.5)
+        {
+            // Internal steep depth cliff: sample the farther/background side
+            // instead of stretching the closer foreground outline across it.
+            coord = posSumLast;
+        }
+        else if (depthLast <= 0.001)
+        {
+            coord = posSum;
+        }
+        else
+        {
+            float before = max(dposLast - depthLast, 0.0);
+            float after = max(depthHit - dpos, 0.0);
+            float denom = before + after;
+            float t = denom > 0.000001 ? clamp(before / denom, 0.0, 1.0) : 0.5;
+            coord = mix(posSumLast, posSum, t);
+        }
+    }
+    else
+    {
+        float maxOvershoot = (pomMode == 1) ? 1.5 : 3.0;
+        float overshoot = clamp(weigth * 0.5 + 0.5, 0.0, maxOvershoot);
+        coord = (posSum - posSumLast) * -overshoot + posSum;
+    }
 
     vec4 outColor;
     if (displayMode == 0)
