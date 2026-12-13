@@ -458,8 +458,8 @@
 
     let needUpdateReverseMapBuffer = true;
 
-    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, pomAlpha: 2 });
-    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, pomAlpha: 0 });
+    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0 });
+    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0 });
     PIXI.DepthPerspectiveFilter.apply = function (filterManager, input, output) {
       this.uniforms.dimensions = {};
       if (input && input.width && input.height) {
@@ -760,7 +760,6 @@
         alphaOnly: 1,
         displayMode: 2,
         pomMode: 0,
-        pomAlpha: 2,
         pan: [0, 0],
         zoom: 1,
         offset: [0, 0],
@@ -793,7 +792,6 @@
         this.uniforms.quality = g.quality || 1.0;
         this.uniforms.displayMode = g.displayMode;
         this.uniforms.pomMode = g.pomMode !== undefined ? g.pomMode : 0;
-        this.uniforms.pomAlpha = g.pomAlpha !== undefined ? g.pomAlpha : 2;
 
         this.uniforms.alphaOnly = 1;
         this.uniforms.jiggleMapMode = 0;
@@ -2325,13 +2323,6 @@
         const idx = modes.indexOf(u.pomMode);
         u.pomMode = modes[(idx + 1) % modes.length];
         updatePOMIndicator();
-      } else if (key.key === 'P') {
-        // Cycle alpha/cliff handling: 2=cliff-reject, 1=alpha-only, 0=off
-        const alphas = [2, 1, 0];
-        const u = window.displacementFilter.uniforms;
-        const idx = alphas.indexOf(u.pomAlpha);
-        u.pomAlpha = alphas[(idx + 1) % alphas.length];
-        updatePOMIndicator();
       } else if (key.key === ',' && strokes.length != 0 && !isDrawing) {
         redoList.push(strokes.pop());
         redraw();
@@ -2376,14 +2367,8 @@
         1: 'legacy 1.5x',
         2: 'clean'
       };
-      const alphaNames = {
-        0: 'off',
-        1: 'alpha-only',
-        2: 'cliff-reject'
-      };
       pomIndicator.innerText =
-        'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ')  |  ' +
-        'pomAlpha: ' + u.pomAlpha + ' (' + (alphaNames[u.pomAlpha] || '?') + ')';
+        'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ')';
       pomIndicator.style.visibility = 'visible';
       // Auto-hide after 2 seconds
       if (updatePOMIndicator._timer) clearTimeout(updatePOMIndicator._timer);
@@ -2925,9 +2910,6 @@ uniform int displayMode;
 // POM refinement: 0 = default 3.0x overshoot, 1 = legacy 1.5x overshoot,
 // 2 = secant + internal-cliff back-side.
 uniform int pomMode;
-// Alpha/cliff handling: 0 = off (raw heightfield), 1 = transparent pixels
-// treated as depth 0, 2 = alpha-aware + reject silhouette cliff entries.
-uniform int pomAlpha;
 
 // 0 = replace transparent pixels with the purple editor backdrop (legacy
 // single-layer view).  1 = keep the layer's own alpha so layers can be
@@ -3111,11 +3093,65 @@ float samplePomDepth(vec2 p)
     // Only treat truly transparent pixels (alpha == 0) as empty space; keeping
     // semi-transparent anti-aliased edge pixels (0 < a < 0.5) at their depth
     // prevents them from detaching and rendering as a flat outline at depth 0.
-    if (pomAlpha >= 1 && textureDiffuseNoBg(p).a <= 0.004)
+    // Raw heightfield is kept for displayMode == 3 (cursor offset lookup).
+    if (displayMode != 3 && textureDiffuseNoBg(p).a <= 0.004)
     {
         return dmin;
     }
     return clamp(textureDepth16(p), dmin, dmax);
+}
+
+vec4 sampleDisplayColor(vec2 coord, bool skipNormal)
+{
+    if (displayMode == 0)
+    {
+        return textureDiffuseNoBg(coord);
+    }
+    if (displayMode == 1)
+    {
+        vec4 n = normal(coord);
+        n.a = textureDiffuseNoBg(coord).a;
+        return n;
+    }
+    if (displayMode == 2 && !skipNormal)
+    {
+        vec4 base = textureDiffuseNoBg(coord);
+        vec4 n = normal(coord);
+        return vec4(base.rgb - vec3(0.5, 0.5, 1.0) + n.rgb, base.a);
+    }
+    return textureDiffuseNoBg(coord);
+}
+
+vec4 applyEditorOverlays(vec4 col, vec2 coord)
+{
+    vec4 outColor = col;
+    if (jiggleMapMode == 1)
+    {
+        float jiggleStr = texture2D(jiggleMap, textureDiffuseCoor(coord))[2];
+        if (jiggleStr != 0.0)
+        {
+            outColor[0] /= 2.0;
+            outColor[0] += jiggleStr / 2.0;
+            outColor[1] /= 2.0;
+            outColor[1] += 0.5 - jiggleStr / 2.0;
+        }
+    }
+
+    if (maskMapMode == 1)
+    {
+        float maskId = texture2D(maskMap, textureDiffuseCoor(coord))[1];
+        int j = int(1. * floor(maskId * 256.0 + 0.5));
+
+        for (int i = 0; i < 256; i++)
+        {
+            if (i == j && selectedMaskId != i)
+            {
+                vec4 maskCol = vec4(maskColors[3 * i], maskColors[3 * i + 1], maskColors[3 * i + 2], 1.);
+                outColor = outColor * 0.33 + maskCol * 0.64;
+            }
+        }
+    }
+    return outColor;
 }
 
 void main(void)
@@ -3134,7 +3170,14 @@ void main(void)
     float dstep = 1.0 / (steps - 1.0);
     vec2 vstep = (vector[1] - vector[0]) / vec2((steps - 1.0));
 
+    vec2 texelInCoord = vec2(fit * zoom) / max(canvasSize, vec2(1.0));
+    vec2 vstepTex = vstep / max(texelInCoord, vec2(0.000001));
+    float texelStep = length(vstepTex);
+    float tiltFactor = smoothstep(0.02, 0.45, length(offset));
+    vec2 backDirTex = texelStep > 0.0001 ? (vstepTex / texelStep) : vec2(0.0, 1.0);
+
     vec2 posSumLast = pos + vector[1];
+    vec2 posSumPrev = posSumLast;
     vec2 posSum = posSumLast;
 
     float weigth = 1.0;
@@ -3142,12 +3185,19 @@ void main(void)
     float dposLast = 1.0;
 
     float depthLast = dmin;
+    float depthPrev = dmin;
     float depthHit = dmin;
     bool hit = false;
     bool wasAbove = true;
     float cliffThickness = dstep * 1.5;
 
-    // GLSL ES 1.00 requires a constant loop bound.  Use MAXSTEPS (1000) and
+    int cliffCount = 0;
+    vec2 cliffCoord0 = vec2(0.0);
+    float cliffAlpha0 = 0.0;
+    vec2 cliffCoord1 = vec2(0.0);
+    float cliffAlpha1 = 0.0;
+
+    // GLSL ES 1.00 requires a constant loop bound.  Use MAXSTEPS (600) and
     // break early once the ray has marched the computed number of steps or
     // hit the surface.
     for (int i = 0; i < int(MAXSTEPS); ++i)
@@ -3159,6 +3209,16 @@ void main(void)
 
         if (dpos > depth)
         {
+            if (!wasAbove)
+            {
+                posSumPrev = vpos;
+                depthPrev = depth;
+            }
+            else
+            {
+                posSumPrev = posSumLast;
+                depthPrev = depthLast;
+            }
             wasAbove = true;
             posSumLast = vpos;
             depthLast = depth;
@@ -3166,14 +3226,60 @@ void main(void)
         }
         else if (wasAbove)
         {
-            // When pomAlpha == 2, reject vertical silhouette cliffs entered
-            // from transparent space below the foreground surface so the 1 px
-            // outline does not smear across the background.
-            if (pomAlpha == 2 && depthLast <= 0.001 && (depth - dpos) > cliffThickness)
+            // Reject vertical silhouette cliffs entered from transparent space
+            // below the foreground surface so the 1 px outline does not smear
+            // across the background.
+            if (displayMode != 3 && depthLast <= 0.001 && (depth - dpos) > cliffThickness)
             {
                 wasAbove = false;
                 continue;
             }
+
+            // Treat extreme internal depth cliffs as a semi-transparent layer
+            // sampled from the background side and continue tracing the ray
+            // behind the foreground surface.
+            if (displayMode != 3 && depthLast > 0.001 && cliffCount < 2 && tiltFactor > 0.001)
+            {
+                bool midCliffStep = (depthPrev > 0.001) && ((depthLast - depthPrev) > 0.025);
+                float floorDepth = midCliffStep ? depthPrev : depthLast;
+                vec2 cliffCenter = midCliffStep ? posSumPrev : posSumLast;
+
+                if ((depth - floorDepth) > 0.015)
+                {
+                    float aheadDepth = max(depth, samplePomDepth(vpos - backDirTex * texelInCoord * 2.5));
+                    float cliffJump = aheadDepth - floorDepth;
+                    float cliffSpan = (midCliffStep ? texelStep : 0.0) + max(texelStep, 1.0) + 2.5;
+                    float cliffSlope = cliffJump / cliffSpan;
+                    float cliffSeverity = tiltFactor * smoothstep(0.05, 0.16, cliffJump) * smoothstep(0.02, 0.055, cliffSlope);
+                    float aboveBottom = max(dposLast - floorDepth, 0.0);
+                    float fadeSpan = clamp(cliffJump, 0.06, 0.26);
+                    float tFade = clamp(aboveBottom / fadeSpan, 0.0, 1.0);
+                    float oneMinusT = 1.0 - tFade;
+                    float cliffFade = oneMinusT * oneMinusT * oneMinusT; // 1.0 at base, 0.5 at t=0.206, 0.0 at t=1.0
+                    float layerAlpha = mix(1.0, cliffFade, cliffSeverity);
+
+                    if (layerAlpha < 0.99)
+                    {
+                        if (layerAlpha > 0.005)
+                        {
+                            if (cliffCount == 0)
+                            {
+                                cliffCoord0 = cliffCenter;
+                                cliffAlpha0 = layerAlpha;
+                            }
+                            else
+                            {
+                                cliffCoord1 = cliffCenter;
+                                cliffAlpha1 = layerAlpha;
+                            }
+                            cliffCount++;
+                        }
+                        wasAbove = false;
+                        continue;
+                    }
+                }
+            }
+
             posSum = vpos;
             depthHit = depth;
             weigth = (depth - dposLast) / dstep;
@@ -3182,9 +3288,11 @@ void main(void)
         }
     };
 
+    bool validHit = hit && depthHit > 0.001;
+
     // Never draw a miss or a hit on the depth == 0 background floor (prevents
     // stray semi-transparent outline pixels from appearing flattened at z = 0).
-    if ((!hit || (pomAlpha >= 1 && depthHit <= 0.001)) && displayMode != 3)
+    if (!validHit && cliffCount == 0 && displayMode != 3)
     {
         if (alphaOnly == 1)
         {
@@ -3197,100 +3305,89 @@ void main(void)
         return;
     }
 
-    vec2 coord;
-    if (pomMode == 2)
+    vec2 coord = posSum;
+    if (displayMode == 3 || validHit)
     {
-        if (depthLast > 0.001 && (depthHit - dpos) > dstep * 2.5)
+        if (pomMode == 2)
         {
-            // Internal steep depth cliff: sample the farther/background side
-            // instead of stretching the closer foreground outline across it.
-            coord = posSumLast;
-        }
-        else if (depthLast <= 0.001)
-        {
-            coord = posSum;
+            if (depthLast > 0.001 && (depthHit - dpos) > dstep * 2.5)
+            {
+                // Internal steep depth cliff: sample the farther/background side
+                // instead of stretching the closer foreground outline across it.
+                coord = posSumLast;
+            }
+            else if (depthLast <= 0.001)
+            {
+                coord = posSum;
+            }
+            else
+            {
+                float before = max(dposLast - depthLast, 0.0);
+                float after = max(depthHit - dpos, 0.0);
+                float denom = before + after;
+                float t = denom > 0.000001 ? clamp(before / denom, 0.0, 1.0) : 0.5;
+                coord = mix(posSumLast, posSum, t);
+            }
         }
         else
         {
-            float before = max(dposLast - depthLast, 0.0);
-            float after = max(depthHit - dpos, 0.0);
-            float denom = before + after;
-            float t = denom > 0.000001 ? clamp(before / denom, 0.0, 1.0) : 0.5;
-            coord = mix(posSumLast, posSum, t);
+            float maxOvershoot = (pomMode == 1) ? 1.5 : 3.0;
+            float overshoot = clamp(weigth * 0.5 + 0.5, 0.0, maxOvershoot);
+            coord = (posSum - posSumLast) * -overshoot + posSum;
         }
-    }
-    else
-    {
-        float maxOvershoot = (pomMode == 1) ? 1.5 : 3.0;
-        float overshoot = clamp(weigth * 0.5 + 0.5, 0.0, maxOvershoot);
-        coord = (posSum - posSumLast) * -overshoot + posSum;
     }
 
-    vec4 outColor;
-    if (displayMode == 0)
-    {
-        outColor = textureDiffuse(coord);
-    }
-    else if (displayMode == 1)
-    {
-        outColor = normal(coord);
-        if (alphaOnly == 1)
-        {
-            outColor.a = textureDiffuseNoBg(coord).a;
-        }
-    }
-    else if (displayMode == 2)
-    {
-        outColor = normalMixed(coord);
-        if (alphaOnly == 1)
-        {
-            outColor.a = textureDiffuseNoBg(coord).a;
-        }
-    }
-    else 
+    if (displayMode == 3)
     {
         vec2 originCoor = (textureDiffuseCoor(coord) - textureDiffuseCoor(pos)) + 0.5;
         gl_FragColor = vec4(
           1. / 256. * floor(originCoor[0] * 256.0 + 0.5),
           1. / 256. * floor(originCoor[1] * 256.0 + 0.5),
-          0.5 + 256. * (originCoor[0]  - (1. / 256. * floor(originCoor[0] * 256.0 + 0.5))), 
+          0.5 + 256. * (originCoor[0]  - (1. / 256. * floor(originCoor[0] * 256.0 + 0.5))),
           0.5 + 256. * (originCoor[1]  - (1. / 256. * floor(originCoor[1] * 256.0 + 0.5))));
-
-          return;
+        return;
     }
 
-    if (jiggleMapMode == 1) {
-      float jiggleStr = texture2D(jiggleMap, textureDiffuseCoor(coord))[2];
-      if (jiggleStr != 0.0) {
-        outColor[0] /= 2.0;
-        outColor[0] += jiggleStr / 2.0;
-        outColor[1] /= 2.0;
-        outColor[1] += 0.5 - jiggleStr / 2.0;
-      }
+    vec4 accum = vec4(0.0);
+    float transmittance = 1.0;
+
+    if (cliffCount >= 1)
+    {
+        vec4 c0 = sampleDisplayColor(cliffCoord0, true);
+        c0 = applyEditorOverlays(c0, cliffCoord0);
+        float a0 = c0.a * cliffAlpha0;
+        accum.rgb += transmittance * c0.rgb * a0;
+        accum.a += transmittance * a0;
+        transmittance *= (1.0 - a0);
     }
 
+    if (cliffCount >= 2 && transmittance > 0.01)
+    {
+        vec4 c1 = sampleDisplayColor(cliffCoord1, true);
+        c1 = applyEditorOverlays(c1, cliffCoord1);
+        float a1 = c1.a * cliffAlpha1;
+        accum.rgb += transmittance * c1.rgb * a1;
+        accum.a += transmittance * a1;
+        transmittance *= (1.0 - a1);
+    }
 
-    if (maskMapMode == 1) {
-      float maskId = texture2D(maskMap, textureDiffuseCoor(coord))[1];
-      int j = int(1. * floor(maskId * 256.0 + 0.5));
-
-      for (int i = 0; i < 256; i++) {
-        if (i == j && selectedMaskId != i) {
-          vec4 maskCol = vec4(maskColors[3 * i], maskColors[3 * i + 1], maskColors[3 * i + 2], 1.);
-          outColor = outColor * 0.33 + maskCol * 0.64;
-        }
-      }
+    if (validHit && transmittance > 0.001)
+    {
+        vec4 surf = sampleDisplayColor(coord, false);
+        surf = applyEditorOverlays(surf, coord);
+        accum.rgb += transmittance * surf.rgb * surf.a;
+        accum.a += transmittance * surf.a;
     }
 
     if (alphaOnly == 1)
     {
-        // The layer texture is composited later; store premultiplied alpha so
-        // a simple src + dst * (1 - a) blend works in the composite pass.
-        gl_FragColor = vec4(outColor.rgb * outColor.a, outColor.a);
+        // The layer texture is composited later; accum is already premultiplied
+        // so a simple src + dst * (1 - a) blend works in the composite pass.
+        gl_FragColor = accum;
     }
     else
     {
-        gl_FragColor = outColor;
+        gl_FragColor = vec4(accum.rgb + vec3(0.5, 0.5, 1.0) * (1.0 - accum.a), 1.0);
     }
 }`;
 
