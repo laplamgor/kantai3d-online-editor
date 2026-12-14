@@ -44,8 +44,6 @@
             class="material-icons icon-align">photo_library</i></a></li>
       <li class="uk-padding-remove uk-margin-top"><a uk-tooltip="Paint depth map (w)"><i
             class="material-icons icon-align">edit</i></a></li>
-      <li class="uk-padding-remove uk-margin-top"><a uk-tooltip="Masks (e)"><i
-            class="material-icons icon-align">layers</i></a></li>
       <li class="uk-padding-remove uk-margin-top"><a uk-tooltip="Jiggle (r)"><i
             class="material-icons icon-align">animation</i></a></li>
       <li class="uk-padding-remove uk-margin-top"><a uk-tooltip="History (t)"><i
@@ -189,38 +187,6 @@
 
       </li>
 
-      <!-- Mask page -->
-      <li uk-filter="animation: fade; target: .js-filter">
-        <div class="uk-margin-xlarge-bottom">
-
-
-          <ul class="js-filter uk-list uk-list-collapse uk-list-divider" id="mask-list"></ul>
-        </div>
-
-        <!-- Bottom button bar -->
-        <div class="uk-background-muted uk-button-group uk-child-width-expand" style="
-          height: 50px; 
-          width: 320px;
-          position: fixed;
-          z-index: 1;
-          bottom: 0;
-          left: 0;
-          overflow-x: hidden;
-          overflow-y: overlay;
-        ">
-          <button class="uk-button uk-button-default uk-padding-remove" id="mask-select-all" uk-tooltip="Select All"><i
-              class="material-icons icon-align">check_box</i></button>
-          <button class="uk-button uk-button-default uk-padding-remove" id="mask-select-none"
-            uk-tooltip="Select None"><i class="material-icons icon-align">check_box_outline_blank</i></button>
-          <button class="uk-button uk-button-default uk-padding-remove" id="mask-select-filter"
-            uk-tooltip="Hide Empty Layers" uk-filter-control=".mask-non-empty"><i
-              class="material-icons icon-align">filter_alt</i></button>
-          <button class="uk-button uk-button-primary uk-padding-remove" id="mask-select-unfilter"
-            uk-tooltip="Show All Layers" uk-filter-control hidden><i
-              class="material-icons icon-align">filter_alt</i></button>
-        </div>
-      </li>
-
       <!-- Jiggle page -->
       <li>
         <div>
@@ -329,9 +295,6 @@
 
       <p>
         <span>Depth Value: </span><span id="depth-value-span">0</span>
-      </p>
-      <p>
-        <span>Mask ID: </span><span id="mask-id-span">0</span>
       </p>
     </div>
 

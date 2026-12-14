@@ -44,9 +44,7 @@
     let bm1Canvas = document.querySelector("#base-map-canvas"); // The canvas containing the base map image
     let bm1Ctx;
 
-    let bm2Canvas, bm2Ctx;                                      // The canvas containing the base map image + mask indicators
-
-    let bm3Canvas, bm3Ctx;                                      // The canvas containing the base map image + mask indicators + cursor
+    let bm3Canvas, bm3Ctx;                                      // The canvas containing the base map image + cursor
 
 
     let bm3Texture;
@@ -75,6 +73,113 @@
     let bgFill = null;
     let bgGrid = null;
     let bgVisible = true;
+    let activeDepthRange = [0.0, 1.0];
+    let activeSkipRadius = 0.0;
+    let bmDirty = true;
+    let dmDirty = true;
+    let jmDirty = true;
+    let lastBgKey = '';
+    let lastCursorKey = '';
+
+    function prepareDepthCanvas(targetCanvas, targetCtx, colorImg) {
+      const fallback = { minDepth: 0.0, maxDepth: 1.0, skipRadius: 0.0 };
+      if (!targetCanvas || !targetCtx || !colorImg) return fallback;
+      const w = targetCanvas.width;
+      const h = targetCanvas.height;
+      if (!w || !h) return fallback;
+      const cCanvas = document.createElement('canvas');
+      cCanvas.width = w;
+      cCanvas.height = h;
+      const cCtx = cCanvas.getContext('2d');
+      cCtx.drawImage(colorImg, 0, 0, w, h);
+      const cData = cCtx.getImageData(0, 0, w, h).data;
+      const dImg = targetCtx.getImageData(0, 0, w, h);
+      const dData = dImg.data;
+
+      // Mask transparent background to depth 0, collect global depth bounds, and
+      // downsample to a 4x4 conservative block-max grid in one pass.
+      const Rb = 6;
+      const gw = (w + 3) >> 2;
+      const gh = (h + 3) >> 2;
+      const grid = new Uint8Array(gw * gh);
+      let minD = 255;
+      let maxD = 0;
+
+      for (let y = 0; y < h; y++) {
+        const gy = (y >> 2) * gw;
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const i = (rowOff + x) * 4;
+          if (cData[i + 3] <= 1) {
+            dData[i] = 0;
+            dData[i + 1] = 0;
+            continue;
+          }
+          const r = dData[i];
+          const g = dData[i + 1];
+          const v = (r === 0 && g === 0) ? 0 : Math.min(255, r + (g > 0 ? 1 : 0));
+          if (v > 0) {
+            if (r < minD) minD = r;
+            if (v > maxD) maxD = v;
+          }
+          const gi = gy + (x >> 2);
+          if (v > grid[gi]) grid[gi] = v;
+        }
+      }
+
+      // 1D-separable monotonic-deque sliding-window max over radius Rb cells
+      // (guarantees conservative max over safeR = Rb * 4 - 4 = 20 texels).
+      const gRow = new Uint8Array(gw * gh);
+      const gMax = new Uint8Array(gw * gh);
+      const qIdx = new Int32Array(Math.max(gw, gh));
+      const qVal = new Uint8Array(Math.max(gw, gh));
+      for (let y = 0; y < gh; y++) {
+        const base = y * gw;
+        let hd = 0, tl = 0;
+        for (let x = 0; x < gw + Rb; x++) {
+          if (x < gw) {
+            const v = grid[base + x];
+            while (tl > hd && qVal[tl - 1] <= v) tl--;
+            qIdx[tl] = x;
+            qVal[tl] = v;
+            tl++;
+          }
+          const ox = x - Rb;
+          if (ox >= 0) {
+            while (hd < tl && qIdx[hd] < ox - Rb) hd++;
+            gRow[base + ox] = qVal[hd];
+          }
+        }
+      }
+      for (let x = 0; x < gw; x++) {
+        let hd = 0, tl = 0;
+        for (let y = 0; y < gh + Rb; y++) {
+          if (y < gh) {
+            const v = gRow[y * gw + x];
+            while (tl > hd && qVal[tl - 1] <= v) tl--;
+            qIdx[tl] = y;
+            qVal[tl] = v;
+            tl++;
+          }
+          const oy = y - Rb;
+          if (oy >= 0) {
+            while (hd < tl && qIdx[hd] < oy - Rb) hd++;
+            gMax[oy * gw + x] = qVal[hd];
+          }
+        }
+      }
+      for (let y = 0; y < h; y++) {
+        const gy = (y >> 2) * gw;
+        const rowOff = y * w;
+        for (let x = 0; x < w; x++) {
+          dData[(rowOff + x) * 4 + 2] = gMax[gy + (x >> 2)];
+        }
+      }
+
+      targetCtx.putImageData(dImg, 0, 0);
+      if (maxD === 0) return { minDepth: 0.0, maxDepth: 1.0, skipRadius: Rb * 4 - 4 };
+      return { minDepth: minD / 255.0, maxDepth: maxD / 255.0, skipRadius: Rb * 4 - 4 };
+    }
 
     // Load base map as buffer
     bmImage.onload = function () {
@@ -83,11 +188,6 @@
       bm1Ctx = bm1Canvas.getContext('2d');
       bm1Ctx.drawImage(bmImage, 0, 0);
       bm1ImageData = bm1Ctx.getImageData(0, 0, bmImage.width, bmImage.height);
-
-      bm2Canvas = new OffscreenCanvas(bmImage.width, bmImage.height);
-      bm2Ctx = bm2Canvas.getContext('2d');
-      bm2Ctx.drawImage(bmImage, 0, 0);
-      bm2ImageData = bm2Ctx.getImageData(0, 0, bmImage.width, bmImage.height);
 
       bm3Canvas = new OffscreenCanvas(bmImage.width, bmImage.height);
       bm3Ctx = bm3Canvas.getContext('2d');
@@ -98,6 +198,7 @@
       baseMapSprite.texture = bm3Texture;
       reverseMapSprite.texture = bm3Texture;
       needUpdateReverseMapBuffer = true;
+      bmDirty = true;
 
 
       window.displacementFilter.uniforms.baseMap = bmFinalSprite.texture;
@@ -116,13 +217,26 @@
         tempCanvas.width = bmImage.width;
         tempCanvas.height = bmImage.height;
         let tmCtx = tempCanvas.getContext('2d');
-        tmCtx.fillStyle = "rgba(127,0,0,1)"; // Everything on the middle plane and mask ID 0
+        tmCtx.fillStyle = "rgba(127,0,0,1)"; // Everything on the middle plane
         tmCtx.fillRect(0, 0, bmImage.width, bmImage.height);
         dmImage.src = tempCanvas.toDataURL('image/png');
+      } else if (dmImage.complete && dmImage.naturalWidth > 0 && dmWorkCtx && dm1Texture) {
+        dmWorkCanvas.width = dmImage.width;
+        dmWorkCanvas.height = dmImage.height;
+        dmWorkCtx.globalCompositeOperation = 'source-over';
+        dmWorkCtx.globalAlpha = 1;
+        dmWorkCtx.drawImage(dmImage, 0, 0, dmWorkCanvas.width, dmWorkCanvas.height);
+        const prep = prepareDepthCanvas(dmWorkCanvas, dmWorkCtx, bmImage);
+        activeDepthRange = [prep.minDepth, prep.maxDepth];
+        activeSkipRadius = prep.skipRadius;
+        dm1Texture.update();
+        dmDirty = true;
+        jmDirty = true;
+        resetDepthHistory();
+        redraw();
       }
 
       resize();
-      refreshMaskListPanel(true);
     }
     bmImage.src = bmPath;
 
@@ -130,12 +244,18 @@
     // Load depth map as buffer
     let dmCanvas = document.querySelector("#depth-map-canvas");;
     let dmCtx;
+    let dmWorkCanvas = document.createElement('canvas');
+    let dmWorkCtx = dmWorkCanvas.getContext('2d');
     let dmPath = defaultLayerList[0].depthMap || './f2152_depth.png';
     let dmImage = new Image();
     let dm1Texture = null;
     let dm2Texture = PIXI.Texture.EMPTY;
 
-    let mm2Texture = PIXI.Texture.EMPTY;
+    let jmCanvas = document.createElement('canvas');
+    let jmCtx = jmCanvas.getContext('2d');
+    let jm1Texture = null;
+    let jm1Sprite = new PIXI.Sprite.from(PIXI.Texture.EMPTY);
+    jm1Sprite.name = 'jm1Sprite';
 
     let blueTexture = PIXI.Texture.EMPTY;
 
@@ -146,14 +266,8 @@
     let dm2Sprite = new PIXI.Sprite.from(PIXI.Texture.EMPTY);
     dm2Sprite.name = 'dm2Sprite';
 
-    let mm2Sprite = new PIXI.Sprite.from(PIXI.Texture.EMPTY);
-    mm2Sprite.name = 'mm2Sprite';
-
     let blueSprite = new PIXI.Sprite.from(PIXI.Texture.EMPTY);
     blueSprite.name = 'blueSprite';
-
-    let maskSprite = new PIXI.Sprite.from(PIXI.Texture.EMPTY);
-    maskSprite.name = 'maskSprite';
 
     dmImage.onload = function () {
       // Switching layers reloads this handler; drop the previous layer's
@@ -169,6 +283,21 @@
       window.jiggledDepthMapRT = null;
       window.jiggledBaseMapRT = null;
 
+      // Preserve the untouched original B channel for jiggle editing/export
+      // before overwriting dmCanvas's B channel with the empty-space skip map.
+      jmCanvas.width = dmImage.width;
+      jmCanvas.height = dmImage.height;
+      jmCtx.globalCompositeOperation = 'source-over';
+      jmCtx.globalAlpha = 1;
+      jmCtx.drawImage(dmImage, 0, 0);
+      if (!jm1Texture) {
+        jm1Texture = PIXI.Texture.from(jmCanvas);
+      } else {
+        jm1Texture.update();
+      }
+      jm1Texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+      jm1Sprite.texture = jm1Texture;
+
       dmCanvas.width = dmImage.width;
       dmCanvas.height = dmImage.height;
       dmCtx = dmCanvas.getContext('2d');
@@ -176,27 +305,39 @@
       dmCtx.globalAlpha = 1;
       dmCtx.drawImage(dmImage, 0, 0);
 
+      dmWorkCanvas.width = dmImage.width;
+      dmWorkCanvas.height = dmImage.height;
+      dmWorkCtx.globalCompositeOperation = 'source-over';
+      dmWorkCtx.globalAlpha = 1;
+      dmWorkCtx.drawImage(dmImage, 0, 0);
+      if (bmImage.complete && bmImage.naturalWidth > 0) {
+        const prep = prepareDepthCanvas(dmWorkCanvas, dmWorkCtx, bmImage);
+        activeDepthRange = [prep.minDepth, prep.maxDepth];
+        activeSkipRadius = prep.skipRadius;
+      } else {
+        activeDepthRange = [0.0, 1.0];
+        activeSkipRadius = 0.0;
+      }
+
       if (!dm1Texture) {
-        dm1Texture = PIXI.Texture.from(dmCanvas);
+        dm1Texture = PIXI.Texture.from(dmWorkCanvas);
       } else {
         dm1Texture.update();
       }
+      dm1Texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
       dm2Texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
+      dm2Texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
 
 
       bmFinalSprite.texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
       dmFinalSprite.texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
-      mmFinalSprite.texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
+      dmFinalSprite.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
       jmFinalSprite.texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
 
 
       dm1Sprite.texture = dm1Texture; // original opened depth map
 
       dm2Sprite.texture = dm2Texture;
-      maskSprite.texture = dm2Texture;
-
-      mm2Texture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
-      mm2Sprite.texture = mm2Texture;
       
       blueTexture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
       blueSprite.texture = blueTexture;
@@ -212,28 +353,18 @@
       window.offsetFilter.uniforms.jiggleMap = dm2Texture; // Not used for offsetFilter
 
 
-      window.jiggleMeshW = Math.ceil(dmImage.width / 10.0);
-      window.jiggleMeshH = Math.ceil(dmImage.height / 10.0);
-      window.jiggledBaseMapMesh = new PIXI.SimplePlane(bmFinalSprite.texture, window.jiggleMeshW, window.jiggleMeshH);
-      window.jiggledDepthMapMesh = new PIXI.SimplePlane(dm1Texture, window.jiggleMeshW, window.jiggleMeshH);
-      window.jiggledBaseMapMesh.scale.set(1, 1);
-
-
-      // This is the render texture of the jiggled mseh
-      window.jiggledDepthMapRT = new PIXI.Sprite(PIXI.RenderTexture.create(dmImage.width, dmImage.height));
-      window.jiggledDepthMapRT.visible = false;
-      app.stage.addChild(window.jiggledDepthMapRT);
-
       window.mousex1 = null;
       window.mousey1 = null;
-      prepareJiggle(dm1Texture, dm1Texture, dm1Texture);
-      window.displacementFilter.uniforms.displacementMap = window.jiggledDepthMapRT.texture;
+      prepareJiggle(dm1Texture, dm1Texture, jm1Texture);
+      window.displacementFilter.uniforms.displacementMap = dmFinalSprite.texture;
 
       window.displacementFilter.uniforms.baseMap = bmFinalSprite.texture;
+      bmDirty = true;
+      dmDirty = true;
+      jmDirty = true;
       
       resize();
       redraw();
-      refreshMaskListPanel(true);
     }
     dmImage.src = dmPath;
 
@@ -275,7 +406,6 @@
       redoList = [];
       for (let k = 0; k < cacheSnapshots.length; k++) {
         cacheSnapshots[k].dm.destroy(true);
-        cacheSnapshots[k].mm.destroy(true);
         cacheSnapshots[k].jm.destroy(true);
       }
       cacheSnapshots = [];
@@ -458,8 +588,8 @@
 
     let needUpdateReverseMapBuffer = true;
 
-    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0 });
-    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0 });
+    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
+    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
     PIXI.DepthPerspectiveFilter.apply = function (filterManager, input, output) {
       this.uniforms.dimensions = {};
       if (input && input.width && input.height) {
@@ -475,21 +605,11 @@
         this.uniforms.quality = 1.0;
       }
 
-      if (!this.uniforms.maskColors && maskColor) {
-        this.uniforms.maskColors = [];
-        for (let i = 0; i < 256; i++) {
-          let color = maskColor[i];
-          this.uniforms.maskColors.push(1.0 / 255.0 * color.r);
-          this.uniforms.maskColors.push(1.0 / 255.0 * color.g);
-          this.uniforms.maskColors.push(1.0 / 255.0 * color.b);
-        }
-      }
+      const hasDepthStrokes = strokes.some(s => !s.isJiggleEditing);
+      this.uniforms.depthRange = hasDepthStrokes ? [0.0, 1.0] : activeDepthRange;
+      this.uniforms.skipRadius = hasDepthStrokes ? 0.0 : (window.hasJiggle && isTilting ? 12.0 : activeSkipRadius);
 
-
-      
-    
-      ////////
-      if (window.jiggledBaseMapMesh) {
+      if (window.hasJiggle && isTilting && window.jiggledBaseMapMesh) {
         var vertices = window.jiggledBaseMapMesh.geometry.buffers[0].data;
         var vertices2 = window.jiggledDepthMapMesh.geometry.buffers[0].data;
 
@@ -524,7 +644,6 @@
             }
           }
 
-
           for (var y = 0; y < window.jiggleMeshH; y++) {
             for (var x = 0; x < window.jiggleMeshW; x++) {
               if (x != 0) {
@@ -536,7 +655,6 @@
             }
           }
 
-
           for (var y = 0; y < window.jiggleMeshH; y++) {
             for (var x = 0; x < window.jiggleMeshW; x++) {
               addDampingForce(x, y);
@@ -544,35 +662,36 @@
             }
           }
 
-          if (isTilting) { // Only preview when user holding right click
-            for (var i = 0; i < window.jigglePositions.length; i++) {
-              var pos = window.jigglePositions[i];
-              vertices[i * 2] = Math.min(Math.max(pos.x, 0), baseMap.width);
-              vertices[i * 2 + 1] = Math.min(Math.max(pos.y, 0), baseMap.height);
+          for (var i = 0; i < window.jigglePositions.length; i++) {
+            var pos = window.jigglePositions[i];
+            vertices[i * 2] = Math.min(Math.max(pos.x, 0), baseMap.width);
+            vertices[i * 2 + 1] = Math.min(Math.max(pos.y, 0), baseMap.height);
 
-              vertices2[i * 2] = vertices[i * 2];
-              vertices2[i * 2 + 1] = vertices[i * 2 + 1];
-            }
+            vertices2[i * 2] = vertices[i * 2];
+            vertices2[i * 2 + 1] = vertices[i * 2 + 1];
           }
         }
         window.jiggledBaseMapMesh.geometry.buffers[0].update();
         window.jiggledDepthMapMesh.geometry.buffers[0].update();
-    
+
         window.jiggledDepthMapMesh.visible = true;
         app.renderer.render(jiggledDepthMapMesh, window.jiggledDepthMapRT.texture, true);
         window.jiggledDepthMapMesh.visible = false;
+        window.jiggledDepthMapRT.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
 
         window.jiggledBaseMapMesh.visible = true;
         app.renderer.render(jiggledBaseMapMesh, window.jiggledBaseMapRT.texture, true);
         window.jiggledBaseMapMesh.visible = false;
-        window.displacementFilter.uniforms.baseMap = window.jiggledBaseMapRT.texture;
+        window.jiggledBaseMapRT.texture.baseTexture.scaleMode = this.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
 
+        this.uniforms.baseMap = window.jiggledBaseMapRT.texture;
+        this.uniforms.displacementMap = window.jiggledDepthMapRT.texture;
+      } else {
+        bmFinalSprite.texture.baseTexture.scaleMode = this.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
+        dmFinalSprite.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+        this.uniforms.baseMap = bmFinalSprite.texture;
+        this.uniforms.displacementMap = dmFinalSprite.texture;
       }
-      window.displacementFilter.uniforms.maskMap = mmFinalSprite.texture;
-      window.displacementFilter.uniforms.maskMapMode = isMaskEditing ? 1 : 0;
-      window.displacementFilter.uniforms.selectedMaskId = maskEditingId;
-
-
       window.displacementFilter.uniforms.jiggleMap = jmFinalSprite.texture;
 
       window.displacementFilter.uniforms.jiggleMapMode = isJiggleEditing ? 1 : 0;
@@ -603,6 +722,10 @@
         this.uniforms.textureHeight = window.displacementFilter.uniforms.textureHeight;
         this.uniforms.textureSize = [this.uniforms.textureWidth, this.uniforms.textureHeight];
         this.uniforms.textureScale = window.displacementFilter.uniforms.textureScale;
+        this.uniforms.depthRange = window.displacementFilter.uniforms.depthRange;
+        this.uniforms.skipRadius = window.displacementFilter.uniforms.skipRadius;
+        this.uniforms.baseMap = window.displacementFilter.uniforms.baseMap;
+        this.uniforms.displacementMap = window.displacementFilter.uniforms.displacementMap;
       }
       this.uniforms.displayMode = 3;
 
@@ -688,13 +811,6 @@
     dm2Container.addChild(dm2Sprite);
 
     
-    var mmFinalSprite = new PIXI.Sprite(PIXI.RenderTexture.create(600, 800));
-    mmFinalSprite.name = 'mmFinalSprite';
-
-    let mm2Container = new PIXI.Container();
-    mm2Container.name = 'mm2Container';
-    mm2Container.addChild(mm2Sprite);
-    
     let blueContainer = new PIXI.Container();
     blueContainer.name = 'blueContainer';
     blueContainer.addChild(blueSprite);
@@ -703,31 +819,18 @@
     jmFinalSprite.name = 'jmFinalSprite';
 
 
-    let maskContainer = new PIXI.Container();
-    maskContainer.name = 'maskContainer';
-    maskContainer.addChild(maskSprite);
-
-
     let depthCacheContainer = new PIXI.Container();
     depthCacheContainer.name = 'depthCacheContainer';
-
-    let maskCacheContainer = new PIXI.Container();
-    maskCacheContainer.name = 'maskCacheContainer';
 
     let jiggleCacheContainer = new PIXI.Container();
     jiggleCacheContainer.name = 'jiggleCacheContainer';
 
     app.stage.addChild(depthCacheContainer);
-    app.stage.addChild(maskCacheContainer);
     app.stage.addChild(jiggleCacheContainer);
-
-    app.stage.addChild(maskContainer);
 
     app.stage.addChild(dmFinalSprite);
     app.stage.addChild(bmFinalSprite);
-    app.stage.addChild(mmFinalSprite);
     app.stage.addChild(jmFinalSprite);
-    app.stage.addChild(mm2Container);
     app.stage.addChild(blueContainer);
     app.stage.addChild(bmContainer);
     app.stage.addChild(dm2Container);
@@ -747,19 +850,16 @@
     // ------------------------------------------------------------------
 
     function createLayerRenderer(layer, index) {
-      const maskColorsZero = new Array(768).fill(0);
       const filter = new PIXI.Filter(null, displacementFrag, {
         displacementMap: PIXI.Texture.from(layer.depthSrc),
         baseMap: PIXI.Texture.from(layer.colorSrc),
         jiggleMap: PIXI.Texture.EMPTY,
-        maskMap: PIXI.Texture.EMPTY,
         jiggleMapMode: 0,
-        maskMapMode: 0,
-        selectedMaskId: 0,
-        maskColors: maskColorsZero,
         alphaOnly: 1,
         displayMode: 2,
         pomMode: 0,
+        skipRadius: 0.0,
+        depthRange: [0.0, 1.0],
         pan: [0, 0],
         zoom: 1,
         offset: [0, 0],
@@ -774,6 +874,12 @@
         frameWidth: 1,
         frameHeight: 1
       });
+      if (filter.uniforms.displacementMap && filter.uniforms.displacementMap.baseTexture) {
+        filter.uniforms.displacementMap.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+      }
+
+      let layerDepthRange = [0.0, 1.0];
+      let layerSkipRadius = 0.0;
 
       filter.apply = function (filterManager, input, output) {
         const g = window.displacementFilter.uniforms;
@@ -792,10 +898,11 @@
         this.uniforms.quality = g.quality || 1.0;
         this.uniforms.displayMode = g.displayMode;
         this.uniforms.pomMode = g.pomMode !== undefined ? g.pomMode : 0;
+        this.uniforms.depthRange = layerDepthRange;
+        this.uniforms.skipRadius = layerSkipRadius;
 
         this.uniforms.alphaOnly = 1;
         this.uniforms.jiggleMapMode = 0;
-        this.uniforms.maskMapMode = 0;
 
         this.uniforms.textureWidth = tw;
         this.uniforms.textureHeight = th;
@@ -814,13 +921,47 @@
       const h = Math.max(1, app.renderer.screen.height || app.renderer.height || 1);
       const rt = PIXI.RenderTexture.create(w, h);
 
-      return { layer, index, filter, container: cont, dummy, rt };
+      let destroyed = false;
+      let maskedDepthTex = null;
+      const baseImg = new Image();
+      const depthImg = new Image();
+      function tryMaskLayerDepth() {
+        if (destroyed) return;
+        if (!baseImg.complete || !baseImg.naturalWidth || !depthImg.complete || !depthImg.naturalWidth) return;
+        const dw = depthImg.naturalWidth;
+        const dh = depthImg.naturalHeight;
+        const dCanvas = document.createElement('canvas');
+        dCanvas.width = dw;
+        dCanvas.height = dh;
+        const dCtx = dCanvas.getContext('2d');
+        dCtx.drawImage(depthImg, 0, 0);
+        const prep = prepareDepthCanvas(dCanvas, dCtx, baseImg);
+        layerDepthRange = [prep.minDepth, prep.maxDepth];
+        layerSkipRadius = prep.skipRadius;
+        if (maskedDepthTex) maskedDepthTex.destroy(true);
+        maskedDepthTex = PIXI.Texture.from(dCanvas);
+        maskedDepthTex.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+        filter.uniforms.displacementMap = maskedDepthTex;
+      }
+      baseImg.onload = tryMaskLayerDepth;
+      depthImg.onload = tryMaskLayerDepth;
+      baseImg.src = layer.colorSrc;
+      depthImg.src = layer.depthSrc;
+
+      return {
+        layer, index, filter, container: cont, dummy, rt,
+        destroy() {
+          destroyed = true;
+          if (maskedDepthTex) { maskedDepthTex.destroy(true); maskedDepthTex = null; }
+        }
+      };
     }
 
     function rebuildLayerRenderers() {
       if (!compositeFilter) return;
 
       for (const r of layerRenderers) {
+        if (r.destroy) r.destroy();
         if (r.rt) { r.rt.destroy(true); r.rt = null; }
         if (r.filter) { r.filter.destroy(); r.filter = null; }
         if (r.container) { r.container.destroy({ children: true }); r.container = null; }
@@ -847,6 +988,7 @@
       if (!bgRT || bgRT.width !== w || bgRT.height !== h) {
         if (bgRT) bgRT.destroy(true);
         bgRT = PIXI.RenderTexture.create(w, h);
+        lastBgKey = '';
       }
       for (const r of layerRenderers) {
         if (!r.rt || r.rt.width !== w || r.rt.height !== h) {
@@ -882,6 +1024,7 @@
       for (let i = n; i < MAX_COMPOSITE_LAYERS; i++) {
         compositeFilter.uniforms['layer' + i] = PIXI.Texture.EMPTY;
       }
+      compositeFilter.uniforms.bgMap = bgRT || PIXI.Texture.EMPTY;
       compositeFilter.uniforms.layerCount = n;
     }
 
@@ -890,6 +1033,14 @@
 
       const w = bgRT.width;
       const h = bgRT.height;
+      const u = window.displacementFilter && window.displacementFilter.uniforms;
+      const tw = (u && u.textureWidth) || bmImage.width || w;
+      const th = (u && u.textureHeight) || bmImage.height || h;
+      const zoom = (u && u.zoom) || 1;
+      const pan = (u && u.pan) || [0, 0];
+      const bgKey = `${w}|${h}|${bgVisible}|${tw}|${th}|${zoom}|${pan[0]}|${pan[1]}|${window.gridW || 10}|${window.gridH || 10}`;
+      if (bgKey === lastBgKey) return;
+      lastBgKey = bgKey;
 
       bgFill.clear();
       bgFill.beginFill(0x8080ff, 1);
@@ -897,14 +1048,9 @@
       bgFill.endFill();
 
       bgGrid.clear();
-      if (bgVisible && window.displacementFilter && window.displacementFilter.uniforms) {
-        const u = window.displacementFilter.uniforms;
-        const tw = u.textureWidth || bmImage.width || w;
-        const th = u.textureHeight || bmImage.height || h;
-        const zoom = u.zoom || 1;
+      if (bgVisible && u) {
         const fit = Math.min(w / tw, h / th);
         const scale = fit * zoom;
-        const pan = u.pan || [0, 0];
         const gw = (window.gridW || 10) * scale;
         const gh = (window.gridH || 10) * scale;
         const ox = w / 2 - pan[0] - (tw / 2) * scale;
@@ -992,21 +1138,7 @@
           isPanning = true;
           return false;
         case 0:
-          if (modifyKey == 'shift') {
-            let checkbox = document.getElementById('mask-' + document.getElementById('mask-id-span').innerText);
-            if (checkbox) {
-              checkbox.checked = true;
-              updateMaskIndicator();
-            }
-          } else if (modifyKey == 'alt') {
-            let checkbox = document.getElementById('mask-' + document.getElementById('mask-id-span').innerText);
-            if (checkbox) {
-              checkbox.checked = false;
-              updateMaskIndicator();
-            }
-          } else {
-            startDrawing();
-          }
+          startDrawing();
           break;
       }
     }
@@ -1091,10 +1223,23 @@
         window.displacementFilter.uniforms.pan[1] -= my;
       }
 
-      // When zoomed in, use nearest pixel rendering to ensure accuracy, 
-      // When zoomed out, use linear mode to reduce aliasing effects
-      window.jiggledBaseMapRT.texture.baseTexture.scaleMode = window.displacementFilter.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
-      window.jiggledDepthMapRT.texture.baseTexture.scaleMode = window.displacementFilter.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
+      // When zoomed in, use nearest pixel rendering for color accuracy;
+      // when zoomed out, use linear filtering on the color map to reduce aliasing.
+      // Always keep the depth map NEAREST: linear filtering corrupts 16-bit R+G
+      // depth values and blends object silhouettes with 0-depth background,
+      // breaking silhouette cliff rejection.
+      if (window.jiggledBaseMapRT && window.jiggledBaseMapRT.texture && window.jiggledBaseMapRT.texture.baseTexture) {
+        window.jiggledBaseMapRT.texture.baseTexture.scaleMode = window.displacementFilter.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
+      }
+      if (window.jiggledDepthMapRT && window.jiggledDepthMapRT.texture && window.jiggledDepthMapRT.texture.baseTexture) {
+        window.jiggledDepthMapRT.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+      }
+      if (bmFinalSprite && bmFinalSprite.texture && bmFinalSprite.texture.baseTexture) {
+        bmFinalSprite.texture.baseTexture.scaleMode = window.displacementFilter.uniforms.zoom >= 1.0 ? PIXI.SCALE_MODES.NEAREST : PIXI.SCALE_MODES.LINEAR;
+      }
+      if (dmFinalSprite && dmFinalSprite.texture && dmFinalSprite.texture.baseTexture) {
+        dmFinalSprite.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
+      }
 
     }
     );
@@ -1148,105 +1293,94 @@
 
       if (window.displacementFilter.uniforms && window.displacementFilter.uniforms.canvasSize && window.displacementFilter.uniforms.textureSize) {
 
-        let r, g, b, a;
+        if (isDrawing || !(isTilting || isPanning)) {
+          let r, g, b, a;
 
-        let x = Math.round(app.renderer.plugins.interaction.mouse.global.x);
-        let y = Math.round(app.renderer.plugins.interaction.mouse.global.y);
-        let w = window.displacementFilter.uniforms.canvasSize[0];
-        let h = window.displacementFilter.uniforms.canvasSize[1];
-        let pos = (y * w + x) * 4;
-        if (needUpdateReverseMapBuffer) {
+          let x = Math.round(app.renderer.plugins.interaction.mouse.global.x);
+          let y = Math.round(app.renderer.plugins.interaction.mouse.global.y);
+          let w = window.displacementFilter.uniforms.canvasSize[0];
+          let h = window.displacementFilter.uniforms.canvasSize[1];
+          let pos = (y * w + x) * 4;
+          if (needUpdateReverseMapBuffer) {
 
-          // only enable filter when updating cursor position map cache
-          containerReverseMap.filters = [window.offsetFilter];
+            // only enable filter when updating cursor position map cache
+            containerReverseMap.filters = [window.offsetFilter];
 
-          if (isPanning || isTilting || isDrawing) {
-
-            if (!isDrawing) {
-              // Reduce cursor position accuracy if not drawing for high FPS when panning or tilting
+            if (isDrawing) {
               // Drawing still need high cursor position accuracy
-              PIXI.DepthPerspectiveFilter.uniforms.quality = 0.1;
+              let rgba = extractOnePixel(containerReverseMap, x, y);
+              r = rgba[0];
+              g = rgba[1];
+              b = rgba[2];
+              a = rgba[3];
+            } else {
+              // The user is moving cursor but not changing the viewport nor drawing
+              // It is helpful to cache the whole screen size reverse map buffer for better performance
+              needUpdateReverseMapBuffer = false;
+              reverseMapBuffer = extractPixelsWithoutPostmultiply(containerReverseMap);
+              r = reverseMapBuffer[pos];
+              g = reverseMapBuffer[pos + 1];
+              b = reverseMapBuffer[pos + 2];
+              a = reverseMapBuffer[pos + 3];
             }
 
-            // If the user is changing the viewport, there is not useful to cache the full screen reverse map
-            // We only pick one pixel for the current cursor position
-            let rgba = extractOnePixel(containerReverseMap, x, y);
-
-            // Resume cursor position accuracy
-            PIXI.DepthPerspectiveFilter.uniforms.quality = 1.0;
-
-            r = rgba[0];
-            g = rgba[1];
-            b = rgba[2];
-            a = rgba[3];
+            // disable filter to improve performance when no need to updating cursor position cache
+            containerReverseMap.filters = [];
           } else {
-            // The user is moving cursor but not changing the viewport nor drawing
-            // It is helpful to cache the whole screen size reverse map buffer for better performance
-            needUpdateReverseMapBuffer = false;
-            reverseMapBuffer = extractPixelsWithoutPostmultiply(containerReverseMap);
+            // existing reverse map buffer cache is still valid
             r = reverseMapBuffer[pos];
             g = reverseMapBuffer[pos + 1];
             b = reverseMapBuffer[pos + 2];
             a = reverseMapBuffer[pos + 3];
           }
 
-          // disable filter to improve performance when no need to updating cursor position cache
-          containerReverseMap.filters = [];
-        } else {
-          // existing reverse map buffer cache is still valid
-          r = reverseMapBuffer[pos];
-          g = reverseMapBuffer[pos + 1];
-          b = reverseMapBuffer[pos + 2];
-          a = reverseMapBuffer[pos + 3];
+          // scale = zoom * fit
+          let scale = window.displacementFilter.uniforms.zoom *
+            Math.min(w / window.displacementFilter.uniforms.textureSize[0], h / window.displacementFilter.uniforms.textureSize[1]);
+
+          let mouseX = (app.renderer.plugins.interaction.mouse.global.x - w / 2 + window.displacementFilter.uniforms.textureSize[0] / 2 * scale);
+          mouseX += window.displacementFilter.uniforms.pan[0];
+          mouseX = mouseX / scale;
+          curOnTexX = mouseX + ((r - 128. + (b - 128.) / 256.) / 256.) * window.displacementFilter.uniforms.textureSize[0] + 0.5;
+
+          let mouseY = (app.renderer.plugins.interaction.mouse.global.y - h / 2 + window.displacementFilter.uniforms.textureSize[1] / 2 * scale);
+          mouseY += window.displacementFilter.uniforms.pan[1];
+          mouseY = mouseY / scale;
+          curOnTexY = mouseY + ((g - 128. + (a - 128.) / 256.) / 256.) * window.displacementFilter.uniforms.textureSize[1] + 0.5;
         }
 
-
-        // scale = zoom * fit
-        let scale = window.displacementFilter.uniforms.zoom *
-          Math.min(w / window.displacementFilter.uniforms.textureSize[0], h / window.displacementFilter.uniforms.textureSize[1]);
-
-        let mouseX = (app.renderer.plugins.interaction.mouse.global.x - w / 2 + window.displacementFilter.uniforms.textureSize[0] / 2 * scale);
-        mouseX += window.displacementFilter.uniforms.pan[0];
-        mouseX = mouseX / scale;
-        curOnTexX = mouseX + ((r - 128. + (b - 128.) / 256.) / 256.) * window.displacementFilter.uniforms.textureSize[0] + 0.5;
-
-        let mouseY = (app.renderer.plugins.interaction.mouse.global.y - h / 2 + window.displacementFilter.uniforms.textureSize[1] / 2 * scale);
-        mouseY += window.displacementFilter.uniforms.pan[1];
-        mouseY = mouseY / scale;
-        curOnTexY = mouseY + ((g - 128. + (a - 128.) / 256.) / 256.) * window.displacementFilter.uniforms.textureSize[1] + 0.5;
-
-        // Update cursor image
+        // Update cursor image (skipped while tilting/panning so no texture rebuild stalls)
         updateCursorImage();
 
-
-        
         // Update cursor tooltip
-        if (modifyKey != '') {
+        if (modifyKey != '' && !(isTilting || isPanning)) {
           document.getElementById('tooltip-span').style.visibility = "visible";
 
           let depthValue = extractOnePixel(dm2Container, curOnTexX, curOnTexY)[0];
-          let maskId = extractOnePixel(mm2Container, curOnTexX, curOnTexY)[1];
           document.getElementById('depth-value-span').innerText = depthValue;
-          document.getElementById('mask-id-span').innerText = maskId;
-          document.getElementById('tooltip-span').style.backgroundColor = "rgba(" + (maskColor[maskId].r / 2 + 127) + "," + (maskColor[maskId].g / 2 + 127) + "," + (maskColor[maskId].b / 2 + 127) + "," + 1 + ")";
         } else {
           document.getElementById('tooltip-span').style.visibility = "hidden";
         }
       }
-      app.renderer.render(bmContainer, bmFinalSprite.texture, true);
-      if (window.jiggledBaseMapMesh) {
-        window.jiggledBaseMapMesh.textureUpdated();
-      }
-      app.renderer.render(dm2Container, dmFinalSprite.texture, true);
-      if (window.jiggledDepthMapMesh) {
-        window.jiggledDepthMapMesh.textureUpdated();
-      }
-      app.renderer.render(mm2Container, mmFinalSprite.texture, true);
 
-      app.renderer.render(blueContainer, jmFinalSprite.texture, true);
-      // if (window.jiggledDepthMapMesh) {
-      //   window.jiggledDepthMapMesh.textureUpdated();
-      // }
+      if (bmDirty) {
+        bmDirty = false;
+        app.renderer.render(bmContainer, bmFinalSprite.texture, true);
+        if (window.jiggledBaseMapMesh) {
+          window.jiggledBaseMapMesh.textureUpdated();
+        }
+      }
+      if (dmDirty) {
+        dmDirty = false;
+        app.renderer.render(dm2Container, dmFinalSprite.texture, true);
+        if (window.jiggledDepthMapMesh) {
+          window.jiggledDepthMapMesh.textureUpdated();
+        }
+      }
+      if (jmDirty) {
+        jmDirty = false;
+        app.renderer.render(blueContainer, jmFinalSprite.texture, true);
+      }
 
       // Render every layer to its own texture, then update the composite pass.
       renderLayers();
@@ -1257,22 +1391,29 @@
     window.addEventListener('resize', resize);
 
     function updateCursorImage() {
-      if (!isNaN(curOnTexX) && !isNaN(curOnTexY)) {
-        bm3Ctx.clearRect(0, 0, dmCanvas.width, dmCanvas.height);
-        bm3Ctx.drawImage(bm2Canvas, 0, 0);
-        bm3Texture.update();
+      const showCursor = !(isTilting || isPanning) && !isNaN(curOnTexX) && !isNaN(curOnTexY);
+      const cx = showCursor ? Math.round(curOnTexX) : 0;
+      const cy = showCursor ? Math.round(curOnTexY) : 0;
+      const r = showCursor ? parseFloat(brushSizeSliders[0].value) : 0;
+      const cursorKey = showCursor ? `${cx}|${cy}|${r}` : 'hidden';
+      if (cursorKey === lastCursorKey) return;
+      lastCursorKey = cursorKey;
 
-        while (cursorContainer.children[0]) {
-          cursorContainer.removeChild(cursorContainer.children[0]);
-        }
+      while (cursorContainer.children[0]) {
+        const oldChild = cursorContainer.children[0];
+        cursorContainer.removeChild(oldChild);
+        try { oldChild.destroy(); } catch (e) { /* already destroyed */ }
+      }
+      if (showCursor) {
         let graphics = new PIXI.Graphics();
         graphics.blendMode = PIXI.BLEND_MODES.ADD;
         graphics.alpha = 0.5;
         const circle = graphics.lineStyle({
           width: 0, alignment: 0.5
-        }).beginFill((128 << 16) + (128 << 8) + 255).drawCircle(Math.round(curOnTexX) - 0.5, Math.round(curOnTexY) - 0.5, brushSizeSliders[0].value - 0.5).endFill();
+        }).beginFill((128 << 16) + (128 << 8) + 255).drawCircle(cx - 0.5, cy - 0.5, r - 0.5).endFill();
         cursorContainer.addChild(circle);
       }
+      bmDirty = true;
     }
 
     // Resize function window
@@ -1288,12 +1429,13 @@
       dummySprite.height = app.renderer.screen.height;
 
       ensureRenderTargets();
+      updateBackground();
     }
 
 
     function startDrawing() {
       if (strokes.length == 0 || strokes[strokes.length - 1].path == null || strokes[strokes.length - 1].path.length > 0) {
-        strokes.push({ path: [], mask: 65535, brushId: 0 });
+        strokes.push({ path: [], brushId: 0 });
         document.getElementById('undo-button').disabled = strokes.length == 0;
       }
       strokes[strokes.length - 1].brushId = brushId;
@@ -1308,18 +1450,13 @@
       let invalidCacheSnapshots = cacheSnapshots.filter(e => e.step > strokes.length - 1); // delete this cache
       for (let k = 0; k < invalidCacheSnapshots.length; k++) {
         invalidCacheSnapshots[k].dm.destroy(true);
-        invalidCacheSnapshots[k].mm.destroy(true);
         invalidCacheSnapshots[k].jm.destroy(true);
       }
       cacheSnapshots = cacheSnapshots.filter(e => e.step <= strokes.length - 1);
 
 
 
-      if (isMaskEditing) {
-        strokes[strokes.length - 1].r1 = parseInt(brushSizeSliders[0].value);
-        strokes[strokes.length - 1].value = maskEditingId;
-        strokes[strokes.length - 1].isMaskEditing = true;
-      } else if (isJiggleEditing) {
+      if (isJiggleEditing) {
         strokes[strokes.length - 1].r1 = parseInt(brushSizeSliders[0].value);
         strokes[strokes.length - 1].value = parseInt(document.getElementById('jiggle-value-slider').value);
         strokes[strokes.length - 1].isJiggleEditing = true;
@@ -1338,7 +1475,7 @@
           case 2:
             strokes[strokes.length - 1].r1 = parseInt(brushSizeSliders[0].value);
             strokes[strokes.length - 1].value = parseInt(document.getElementById('smooth-value-slider').value);
-            break; f
+            break;
         }
       }
 
@@ -1353,9 +1490,6 @@
         resetJiggleMovementFromDepth(dm2Texture);
       }
       isDrawing = false;
-      if (isMaskEditing) {
-        refreshMaskListPanel();
-      }
       if (isJiggleEditing) {
 
       
@@ -1381,11 +1515,6 @@
       depthCacheSprite.name = 'stepCacheSprite-' + stepNum;
       depthCacheContainer.addChild(depthCacheSprite);
 
-      let currentMaskRenderTexture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
-      var maskCacheSprite = new PIXI.Sprite(currentMaskRenderTexture);
-      maskCacheSprite.name = 'maskCacheSprite-' + stepNum;
-      maskCacheContainer.addChild(maskCacheSprite);
-
 
       let currentJiggleRenderTexture = PIXI.RenderTexture.create(dmImage.width, dmImage.height);
       var jiggleCacheSprite = new PIXI.Sprite(currentJiggleRenderTexture);
@@ -1395,22 +1524,19 @@
 
       if (strokes.length == 0) {
         app.renderer.render(dm1Sprite, currentDepthRenderTexture);
-        app.renderer.render(dm1Sprite, currentMaskRenderTexture);
-        app.renderer.render(dm1Sprite, currentJiggleRenderTexture);
+        app.renderer.render(jm1Sprite, currentJiggleRenderTexture);
       } else {
         app.renderer.render(dm2Container, currentDepthRenderTexture);
-        app.renderer.render(mm2Container, currentMaskRenderTexture);
         app.renderer.render(blueContainer, currentJiggleRenderTexture);
       }
 
-      cacheSnapshots.push({ step: stepNum, dm: depthCacheSprite, mm: maskCacheSprite , jm: jiggleCacheSprite });
+      cacheSnapshots.push({ step: stepNum, dm: depthCacheSprite, jm: jiggleCacheSprite });
       let j = 0; // j is the position of the previous cached object. must older than current position
       for (let k = 1; k < cacheSnapshots.length; k++) {
         let c = cacheSnapshots[k];
         if (3 * c.step - 2 * j <= stepNum) {
           cacheSnapshots = cacheSnapshots.filter(e => e !== c); // delete this cache
           c.dm.destroy(true);
-          c.mm.destroy(true);
           c.jm.destroy(true);
           break; // for each new step, it will at most delete one old cache
         } else {
@@ -1419,19 +1545,15 @@
       }
 
       app.renderer.render(depthCacheSprite, dm2Texture);
-      app.renderer.render(maskCacheSprite, mm2Texture);
       app.renderer.render(jiggleCacheSprite, blueTexture);
+      dmDirty = true;
+      jmDirty = true;
 
       // remove all children
       while (dm2Container.children[0]) {
         dm2Container.removeChild(dm2Container.children[0]);
       }
       dm2Container.addChild(dm2Sprite);
-
-      while (mm2Container.children[0]) {
-        mm2Container.removeChild(mm2Container.children[0]);
-      }
-      mm2Container.addChild(mm2Sprite);
       
       while (blueContainer.children[0]) {
         blueContainer.removeChild(blueContainer.children[0]);
@@ -1468,12 +1590,7 @@
         }
       }
       app.renderer.render(cached.dm, dm2Texture);
-      app.renderer.render(cached.mm, mm2Texture);
       app.renderer.render(cached.jm, blueTexture);
-
-      if (strokes.length > 0) {
-        strokes[strokes.length - 1].mask = getCurrentMaskSelected();
-      }
 
 
       // remove all children
@@ -1481,10 +1598,6 @@
         dm2Container.removeChild(dm2Container.children[0]);
       }
       dm2Container.addChild(dm2Sprite);
-      while (mm2Container.children[0]) {
-        mm2Container.removeChild(mm2Container.children[0]);
-      }
-      mm2Container.addChild(mm2Sprite);
       while (blueContainer.children[0]) {
         blueContainer.removeChild(blueContainer.children[0]);
       }
@@ -1492,12 +1605,8 @@
 
 
       // Draw all uncached steps
-      let maskUpdated = false;
       for (let i = cached.step; i < strokes.length; i++) {
-        if (strokes[i].isMaskEditing) {
-          drawMaskLine2(strokes[i], strokes[i].path, strokes[i].r1, strokes[i].value)
-          maskUpdated = true;
-        } else if (strokes[i].isJiggleEditing) {
+        if (strokes[i].isJiggleEditing) {
           drawJiggleine2(strokes[i], strokes[i].path, strokes[i].r1, strokes[i].value);
         } else {
           switch (strokes[i].brushId) {
@@ -1514,10 +1623,8 @@
           }
         }
       }
-
-      if (maskUpdated) {
-        updateMaskIndicator();
-      }
+      dmDirty = true;
+      jmDirty = true;
     }
 
 
@@ -1570,25 +1677,12 @@
       dm2Container.addChild(stroke.lineContainer);
     }
 
-    function getCurrentMaskSelected() {
-      let newMasks = { length: 0 };
-      for (let i = 0; i < 255; i++) {
-        let checkbox = document.getElementById('mask-' + i);
-        if (!checkbox || checkbox.checked) {
-          newMasks[i] = 1;
-          newMasks.length = newMasks.length + 1;
-        }
-      }
-      return newMasks;
-    }
-
     function drawFlatLine(stroke, path, radius, depth, alpha, sign, isBlur) {
       const graphics = new PIXI.Graphics();
 
       let brushFilter;
       if (isBlur) {
         brushFilter = new BlurFilter();
-        brushFilter.maskMap = mm2Sprite.texture;
         brushFilter.depthMap = dm2Texture;
 
         brushFilter.alpha = 1; // roller mode
@@ -1596,7 +1690,6 @@
 
       } else {
         brushFilter = new BrushFilter();
-        brushFilter.maskMap = mm2Texture;
         if (sign > 0) {
           brushFilter.alpha = alpha;
           brushFilter.blendMode = PIXI.BLEND_MODES.ADD;
@@ -1659,10 +1752,6 @@
       brushFilter.brushPos = { 0: graphics.filterArea.x, 1: graphics.filterArea.y };
       brushFilter.brushSize = { 0: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.width))), 1: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.height))) };
       brushFilter.canvasSize = { 0: bmImage.width, 1: bmImage.height };
-      brushFilter.maskIds = Array(256).fill(0);
-      for (let i = 0; i < 256; i++) {
-        brushFilter.maskIds[i] = stroke.mask[i];
-      }
     }
 
 
@@ -1789,276 +1878,7 @@
     }
 
 
-    const maskColor = {};
-    for (let i = 0; i < 256; i++) {
-      let color = {};
-      color.r = 0b10000000 - ((i & 0b01000000) << 1) + ((i & 0b00000001) << 6) + 0b00100000 - ((i & 0b00001000) << 2); // r
-      color.g = 0b10000000 - ((i & 0b00000010) << 6) + ((i & 0b10000000) >> 1) + 0b00100000 - ((i & 0b00010000) << 1); // g
-      color.b = 0b10000000 - ((i & 0b00000100) << 5) + ((i & 0b00100000) << 1) + 0b00100000; // b
-      maskColor[i] = color;
-    }
-
-    function initMaskListPanel() {
-      let maskList = document.getElementById('mask-list');
-      maskList.replaceChildren();
-
-
-      for (let maskId = 0; maskId < 256; maskId++) {
-        let li = document.createElement('li');
-        li.id = 'mask-item-' + maskId;
-        li.style.backgroundColor = "rgba(" + maskColor[maskId].r + "," + maskColor[maskId].g + "," + maskColor[maskId].b + "," + 0.5 + ")";
-
-        // Create checkbox
-        let input = document.createElement("input");
-        input.type = 'checkbox';
-        input.classList.add("uk-checkbox");
-        input.id = 'mask-' + maskId;
-        input.name = 'mask-checkbox';
-        input.checked = true;
-        input.addEventListener('change', updateMaskIndicator);
-
-        // Create thumbnail
-        let liCanvas = document.createElement("CANVAS");
-        liCanvas.width = 100;
-        liCanvas.height = 100;
-        liCanvas.id = 'mask-thumbnail-canvas-' + maskId;
-
-
-        // Create edit button
-        let a = document.createElement("a");
-        a.id = 'mask-edit-button-' + maskId;
-        a.innerHTML = '<i class="material-icons icon-align">edit</i>';
-        a.classList.add("uk-link-heading");
-        a.classList.add("uk-padding-small");
-        a.name = "mask-edit-icon";
-        a.href = "#";
-        a.setAttribute('uk-tooltip', "Edit");
-        a.setAttribute('mask-id', maskId);
-        a.addEventListener('click', function (e) {
-          let editButtons = document.getElementsByName('mask-edit-icon');
-          for (let button of editButtons) {
-            button.innerHTML = '<i class="material-icons icon-align">edit</i>';
-            button.setAttribute('uk-tooltip', "Edit");
-          }
-          if (this.getAttribute('mask-id') != maskEditingId || !isMaskEditing) {
-            this.innerHTML = '<i class="material-icons icon-align">done_outline</i>';
-            this.setAttribute('uk-tooltip', "Done");
-            maskEditingIdLast = maskEditingId;
-            maskEditingId = maskId;
-            isMaskEditing = true;
-          } else if (isMaskEditing) {
-            isMaskEditing = false;
-          }
-          updateMaskIndicator();
-        });
-
-        // The # number for easier identifying
-        let dd = document.createElement("div")
-        dd.innerText = '#' + maskId;
-        dd.style.float = 'right';
-        dd.style.position = 'absolute';
-        dd.style.height = 'auto';
-        dd.style.bottom = '0';
-        dd.style.right = '0';
-        dd.style.color = 'white';
-        dd.style['font-size'] = '3em';
-        dd.style['font-weight'] = '100';
-        dd.style.display = 'inline-block';
-        dd.style['line-height'] = '1';
-
-        let label = document.createElement("label");
-        label.appendChild(a);
-        label.appendChild(input);
-        label.appendChild(liCanvas);
-
-        li.appendChild(label);
-        li.style.position = 'relative';
-        li.appendChild(dd);
-
-        maskList.appendChild(li);
-        maskList.appendChild(li);
-
-      }
-    }
-    initMaskListPanel();
-
-    function refreshMaskListPanel(refrashAll) {
-      if (!bmImage.width || !dmCtx) {
-        return;
-      }
-
-      let dmTempCanvas = app.renderer.extract.canvas(mm2Container);
-      let dmImageData = dmTempCanvas.getContext('2d').getImageData(0, 0, bmImage.width, bmImage.height);
-      let dmdd = dmImageData.data;
-
-      let set1 = new Map();
-      for (let j = 0; j < dmdd.length; j += 4) {
-        let maskId = dmdd[j + 1];
-        set1.set(maskId, maskId);
-      }
-
-      for (let maskId = 0; maskId < 256; maskId++) {
-        let li = document.getElementById('mask-item-' + maskId);
-        li.classList.remove('mask-non-empty');
-      }
-
-
-      let tempCanvas = new OffscreenCanvas(bmImage.width, bmImage.height);
-      const tmCtx = tempCanvas.getContext('2d');
-      for (let maskId = 0; maskId < 256; maskId++) {
-        if ((set1.get(maskId) === maskId) || refrashAll) {
-          let li = document.getElementById('mask-item-' + maskId);
-
-          if (set1.get(maskId) === maskId) {
-            li.classList.add('mask-non-empty');
-          }
-
-          // Update thumbnail
-          // Draw the temp canvas
-          tmCtx.globalCompositeOperation = 'source-over';
-          tmCtx.clearRect(0, 0, bmImage.width, bmImage.height);
-          let tmImageData = tmCtx.createImageData(bmImage.width, bmImage.height);
-          let tmdd = tmImageData.data;
-          for (let j = 3; j < dmdd.length; j += 4) {
-            tmdd[j] = dmdd[j - 2] == maskId ? 255 : 0; // a, if it match any given mask, opacity set to 1
-          }
-          tmCtx.putImageData(tmImageData, 0, 0);
-          tmCtx.globalCompositeOperation = 'source-in';
-          tmCtx.drawImage(bmImage, 0, 0);
-          let liCanvas = document.getElementById('mask-thumbnail-canvas-' + maskId);
-          let ctx = liCanvas.getContext('2d');
-          ctx.clearRect(0, 0, 100, 100);
-          ctx.drawImage(tempCanvas, 0, 0, 100, 100);
-        }
-      }
-    }
-
-    let isMaskEditing = false;
-    let maskEditingId = 0;
-    let maskEditingIdLast = 0;
-    let isMaskIndicatorOn = true;
-
     let isJiggleEditing = false;
-    
-
-
-    function updateMaskIndicator() {
-      // Redraw the basemap
-      bm2Ctx = bm2Canvas.getContext('2d');
-      bm2Ctx.clearRect(0, 0, bmImage.width, bmImage.height);
-      bm2Ctx.drawImage(bmImage, 0, 0);
-
-      if (!isMaskEditing && isMaskIndicatorOn) {
-
-        let mask = getCurrentMaskSelected();
-
-        let dmTempCanvas = app.renderer.extract.canvas(mm2Container);
-        let dmImageData = dmTempCanvas.getContext('2d').getImageData(0, 0, bmImage.width, bmImage.height);
-        let dmdd = dmImageData.data;
-
-        let tempCanvas = new OffscreenCanvas(bmImage.width, bmImage.height);
-        let tmCtx = tempCanvas.getContext('2d');
-        let tmImageData = tmCtx.createImageData(bmImage.width, bmImage.height);
-        tmImageData.data = extractPixelsWithoutPostmultiply(mm2Container);
-        let tmdd = tmImageData.data;
-
-        tmCtx.clearRect(0, 0, bmImage.width, bmImage.height);
-        for (let i = 0; i < dmdd.length; i += 4) {
-          // half transparent red on the masked area. invisible on the editable area
-          if (mask[dmdd[i + 1]] != 1) {
-            // Red
-            tmdd[i] = 255;
-            tmdd[i + 1] = 0;
-            tmdd[i + 2] = 0;
-            tmdd[i + 3] = 128;
-          }
-        }
-        tmCtx.putImageData(new ImageData(tmdd, bmImage.width, bmImage.height), 0, 0);
-        bm2Ctx.drawImage(tempCanvas, 0, 0);
-      }
-      bm3Texture.update();
-    }
-
-    function drawMaskLine2(stroke, path, radius, depth, maskid) {
-      if (stroke.lines) {
-        for (let index = 0; index < stroke.lines.length; ++index) {
-          stroke.lines[index].destroy(true);
-        }
-        stroke.lineContainer.destroy(true);
-      }
-      stroke.lineContainer = new PIXI.Container();
-      stroke.lineContainer.name = 'line(mask)';
-      stroke.lines = [];
-
-
-
-      const graphics = new PIXI.Graphics();
-
-      let brushFilter;
-      brushFilter = new BrushFilter();
-      brushFilter.maskMap = mm2Texture;
-      brushFilter.alpha = 1; // roller mode
-      graphics.filters = [brushFilter];
-
-      if (path.length == 1) {
-        // Single point only, cannot use path
-        const circle = graphics.lineStyle({
-          width: 0, alignment: 0.5
-        }).beginFill(depth << 8 + 0).drawCircle(path[0].x - 0.5, path[0].y - 0.5, radius - 0.5).endFill();
-        circle.name = 'circle a:' + 1 + ' r:' + radius;
-      } else {
-        // Multi points line
-        const pixiLine = graphics.lineStyle({
-          width: radius * 2. - 1.,
-          color: depth << 8 + 0 + 0,
-          alignment: 0.5,
-          join: 'round',
-          cap: 'round'
-        }).moveTo(path[0].x - 0.5, path[0].y - 0.5);
-        pixiLine.name = 'flatLine a:' + 1 + ' r:' + radius;
-
-        
-        let point3;
-        let point2;
-        let point1;
-        for (let index = 0; index < path.length; ++index) {
-          let point = path[index];
-          if ((point3 && point.x == point3.x && point.y == point3.y)
-           || (point2 && point.x == point2.x && point.y == point2.y)
-           || (point1 && point.x == point1.x && point.y == point1.y)) {
-            // pixi has bug when drawing line when position n is same as n+2
-            // https://github.com/pixijs/pixijs/issues/5006
-            // skip this position
-          } else {
-            pixiLine.lineTo(point.x - 0.5, point.y - 0.5);
-            point3 = point2;
-            point2 = point1;
-            point1 = point;
-          }
-        }
-      }
-
-
-      stroke.lines.push(graphics);
-      stroke.lineContainer.addChild(graphics);
-
-      let bounds = stroke.lineContainer.getBounds();
-      graphics.filterArea = bounds.clone();
-      graphics.filterArea.x = Math.max(graphics.filterArea.x, 0.0);
-      graphics.filterArea.y = Math.max(graphics.filterArea.y, 0.0);
-      graphics.filterArea.width = Math.min(graphics.filterArea.width + bounds.x - graphics.filterArea.x, bmImage.width - graphics.filterArea.x);
-      graphics.filterArea.height = Math.min(graphics.filterArea.height + bounds.y - graphics.filterArea.y, bmImage.height - graphics.filterArea.y);
-      brushFilter.brushPos = { 0: graphics.filterArea.x, 1: graphics.filterArea.y };
-      brushFilter.brushSize = { 0: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.width))), 1: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.height))) };
-      brushFilter.canvasSize = { 0: bmImage.width, 1: bmImage.height };
-      brushFilter.maskIds = Array(256).fill(0);
-      for (let i = 0; i < 256; i++) {
-        brushFilter.maskIds[i] = stroke.mask[i];
-      }
-
-      mm2Container.addChild(stroke.lineContainer);
-    }
-    
 
     function drawJiggleine2(stroke, path, radius, depth) {
       if (stroke.lines) {
@@ -2077,7 +1897,6 @@
 
       let brushFilter;
       brushFilter = new BrushFilter();
-      brushFilter.maskMap = mm2Sprite.texture;
       brushFilter.alpha = 1; // roller mode
       graphics.filters = [brushFilter];
 
@@ -2132,7 +1951,6 @@
       brushFilter.brushPos = { 0: graphics.filterArea.x, 1: graphics.filterArea.y };
       brushFilter.brushSize = { 0: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.width))), 1: Math.pow(2, Math.ceil(Math.log2(graphics.filterArea.height))) };
       brushFilter.canvasSize = { 0: bmImage.width, 1: bmImage.height };
-      brushFilter.maskIds = Array(256).fill(1); // Jiggle map don't care about mask
 
       blueContainer.addChild(stroke.lineContainer);
     }
@@ -2147,44 +1965,16 @@
 
 
       let dmData = extractPixelsWithoutPostmultiply(dm2Container);
-      let mmDate = extractPixelsWithoutPostmultiply(mm2Container);
       let jmDate = extractPixelsWithoutPostmultiply(blueContainer);
 
       for (var i = 0; i < tmdd.length; i += 4) {
-        tmdd[i + 0] = dmData[i + 0]; // the depth data
-        tmdd[i + 1] = mmDate[i + 1]; // the mask ID data
+        tmdd[i + 0] = dmData[i + 0]; // the depth high byte
+        tmdd[i + 1] = dmData[i + 1]; // the depth low byte
         tmdd[i + 2] = jmDate[i + 2]; // reserved only. currently not used.
         tmdd[i + 3] = 255; // reserved only. currently always full
       }
       tmCtx.putImageData(tmImageData, 0, 0);
       return tempCanvas;
-    }
-
-
-    document.getElementById('mask-select-all').onclick = function () {
-      let checkboxes = document.getElementsByName('mask-checkbox');
-      for (let checkbox of checkboxes) {
-        checkbox.checked = true;
-      }
-      updateMaskIndicator();
-    }
-
-    document.getElementById('mask-select-none').onclick = function () {
-      let checkboxes = document.getElementsByName('mask-checkbox');
-      for (let checkbox of checkboxes) {
-        checkbox.checked = false;
-      }
-      updateMaskIndicator();
-    }
-
-    document.getElementById('mask-select-filter').onclick = function () {
-      document.getElementById('mask-select-unfilter').hidden = false;
-      this.hidden = true;
-    }
-
-    document.getElementById('mask-select-unfilter').onclick = function () {
-      document.getElementById('mask-select-filter').hidden = false;
-      this.hidden = true;
     }
 
     // UI event for download button
@@ -2200,11 +1990,7 @@
     
     document.getElementById('top-switcher').addEventListener("show", function (e) {
       let old = isJiggleEditing;
-      isJiggleEditing = e.detail[0].index() == 3;
-
-      // TODO: add this logic to auto finish mask editing when switch tab
-      // isMaskEditing = isMaskEditing && e.detail[0].index() == 2;
-      // updateMaskIndicator();
+      isJiggleEditing = e.detail[0].index() == 2;
     });
 
 
@@ -2262,11 +2048,7 @@
 
     function onKeyDown(key) {
 
-      if (key.key === '\\') {
-        // Toggle the mask indicator, just like in Photoshop
-        isMaskIndicatorOn = !isMaskIndicatorOn;
-        updateMaskIndicator();
-      } else if (key.key === '1') {
+      if (key.key === '1') {
         window.displacementFilter.uniforms.displayMode = 0;
       } else if (key.key === '2') {
         window.displacementFilter.uniforms.displayMode = 1;
@@ -2278,14 +2060,12 @@
         UIkit.switcher("#top-tab").show(0);
       } else if (key.key === 'w') {
         UIkit.switcher("#top-tab").show(1);
-      } else if (key.key === 'e') {
-        UIkit.switcher("#top-tab").show(2);
       } else if (key.key === 'r') {
-        UIkit.switcher("#top-tab").show(3);
+        UIkit.switcher("#top-tab").show(2);
       } else if (key.key === 't') {
-        UIkit.switcher("#top-tab").show(4);
+        UIkit.switcher("#top-tab").show(3);
       } else if (key.key === 'y') {
-        UIkit.switcher("#top-tab").show(5);
+        UIkit.switcher("#top-tab").show(4);
       } else if (key.key === 'a') {
         UIkit.switcher("#top-tab").show(1);
         UIkit.switcher("#brush-tab").show(0);
@@ -2311,11 +2091,6 @@
         UIkit.switcher("#brush-switcher").show(0);
         UIkit.switcher("#flip-switcher").show(1);
         UIkit.switcher("#pen-flip-switcher").show(1);
-      } else if (key.key === 'c') {
-        // if editing mask, switch to last selected mask
-        if (isMaskEditing && maskEditingIdLast != maskEditingId) {
-          document.getElementById('mask-edit-button-' + maskEditingIdLast).click();
-        }
       } else if (key.key === 'p') {
         // Cycle POM refinement: 0=default (3.0x), 1=legacy 1.5x, 2=clean (secant)
         const modes = [0, 1, 2];
@@ -2439,15 +2214,18 @@
 
       // This is the jiggled mseh
       window.jiggledDepthMapMesh = new PIXI.SimplePlane(dmFinalSprite.texture, window.jiggleMeshW, window.jiggleMeshH);
+      window.jiggledDepthMapMesh.visible = false;
 
       // This is the render texture of the jiggled mseh
       window.jiggledDepthMapRT = new PIXI.Sprite(PIXI.RenderTexture.create(baseMapTexture.width, baseMapTexture.height));
+      window.jiggledDepthMapRT.texture.baseTexture.scaleMode = PIXI.SCALE_MODES.NEAREST;
       window.jiggledDepthMapRT.visible = false;
       window.jiggledBaseMapRT = new PIXI.Sprite(PIXI.RenderTexture.create(baseMapTexture.width, baseMapTexture.height));
       window.jiggledBaseMapRT.visible = false;
 
       
       window.jiggledBaseMapMesh = new PIXI.SimplePlane(bmFinalSprite.texture, window.jiggleMeshW, window.jiggleMeshH);
+      window.jiggledBaseMapMesh.visible = false;
       
       app.stage.addChild(window.jiggledDepthMapRT);
       app.stage.addChild(window.jiggledDepthMapMesh);
@@ -2456,6 +2234,7 @@
       
       window.gridW = baseMapTexture.width / (window.jiggleMeshW - 1.0);
       window.gridH = baseMapTexture.height / (window.jiggleMeshH - 1.0);
+      window.hasJiggle = false;
       for (var y = 0; y < window.jiggleMeshH; y++) {
         for (var x = 0; x < window.jiggleMeshW; x++) {
           window.jigglePositions.push({ x: window.gridW * x, y: y * window.gridH });
@@ -2466,6 +2245,7 @@
           var subpixelIndex = (Math.min(Math.floor(y * gridH), baseMapTexture.height - 1) * baseMapTexture.width + Math.min(Math.floor(x * window.gridW), baseMapTexture.width - 1)) * 4;
           var r = dmData[subpixelIndex];
           var b = jmData[subpixelIndex + 2];
+          if (b > 0) window.hasJiggle = true;
 
           window.damping.push(1.0 / (b / 255.0 * 16.0 + 1));
           window.springiness.push(1.0 / (b / 255.0 * 32.0 + 1));
@@ -2508,10 +2288,12 @@
       window.jiggleStaticFlags = [];
       window.damping = [];
       window.springiness = [];
+      window.hasJiggle = false;
       for (var y = 0; y < window.jiggleMeshH; y++) {
         for (var x = 0; x < window.jiggleMeshW; x++) {
           var subpixelIndex = (Math.min(Math.floor(y * gridH), JiggleMapTexture.height - 1) * JiggleMapTexture.width + Math.min(Math.floor(x * window.gridW), JiggleMapTexture.width - 1)) * 4;
           var b = jmData[subpixelIndex + 2];
+          if (b > 0) window.hasJiggle = true;
 
           window.damping.push(1.0 / (b / 255.0 * 16.0 + 1));
           window.springiness.push(1.0 / (b / 255.0 * 32.0 + 1));
@@ -2580,21 +2362,24 @@
     function springUpdate(x1, y1, x2, y2) {
       let i1 = x1 + y1 * window.jiggleMeshW;
       let i2 = x2 + y2 * window.jiggleMeshW;
-      if (window.jiggleStaticFlags[i1] && window.jiggleStaticFlags[i2]) 
+      if (window.jiggleStaticFlags[i1] && window.jiggleStaticFlags[i2])
           return;
 
       let distanceOrigin = (x2 - x1) * window.gridW + (y2 - y1) * window.gridH;
-      
-      let diff = sub(window.jigglePositions[i1], window.jigglePositions[i2]);
-      let distance = len(diff);
+      let p1 = window.jigglePositions[i1];
+      let p2 = window.jigglePositions[i2];
+      let dx = p1.x - p2.x;
+      let dy = p1.y - p2.y;
+      let distance = Math.sqrt(dx * dx + dy * dy);
+      if (distance <= 1e-6) return;
 
-      let springiness = (window.springiness[i1] + window.springiness[i2]) / 2.0;
+      let springiness = (window.springiness[i1] + window.springiness[i2]) * 0.5;
+      let springForce = springiness * (distanceOrigin - distance) / distance;
+      let fx = dx * springForce;
+      let fy = dy * springForce;
 
-      let springForce = springiness * (distanceOrigin - distance);
-      let frcToAdd = tim(diff, 1.0 / distance * springForce);
-
-      addForce(x1, y1, frcToAdd.x, frcToAdd.y);
-      addForce(x2, y2, -frcToAdd.x, -frcToAdd.y);
+      addForce(x1, y1, fx, fy);
+      addForce(x2, y2, -fx, -fy);
     }
 
 
@@ -2692,7 +2477,7 @@
 
   class BlurFilter extends PIXI.Filter {
     constructor(alpha = 1.0) {
-      super(null, blurFrag, { uAlpha: 1, maskMap: PIXI.Texture.EMPTY, depthMap: PIXI.Texture.EMPTY, maskIds: new Array(256) });
+      super(null, blurFrag, { uAlpha: 1, depthMap: PIXI.Texture.EMPTY });
       this.alpha = alpha;
     }
     get alpha() {
@@ -2701,23 +2486,11 @@
     set alpha(value) {
       this.uniforms.uAlpha = value;
     }
-    get maskMap() {
-      return this.uniforms.maskMap;
-    }
-    set maskMap(value) {
-      this.uniforms.maskMap = value;
-    }
     get depthMap() {
       return this.uniforms.depthMap;
     }
     set depthMap(value) {
       this.uniforms.depthMap = value;
-    }
-    get maskIds() {
-      return this.uniforms.maskIds;
-    }
-    set maskIds(value) {
-      this.uniforms.maskIds = value;
     }
     get brushSize() {
       return this.uniforms.brushSize;
@@ -2745,10 +2518,6 @@ varying vec2 vTextureCoord;
 uniform sampler2D uSampler;
 uniform float uAlpha;
 
-uniform sampler2D maskMap;
-uniform int maskIds[256];
-
-
 uniform sampler2D depthMap;
 
 uniform vec2 brushSize;
@@ -2756,11 +2525,6 @@ uniform vec2 brushPos;
 uniform vec2 canvasSize;
 
 #define MAXDISTANCE 10.0
-
-float getMaskColor(vec2 coord)
-{
-  return (texture2D(maskMap, (coord * brushSize + brushPos) / canvasSize) * uAlpha)[1];
-}
 
 vec4 getBrushColor(vec2 coord)
 {
@@ -2772,25 +2536,6 @@ vec4 getDepthColor(vec2 coord)
   return (texture2D(depthMap, (coord * brushSize + brushPos) / canvasSize));
 }
 
-
-bool checkDraw(vec2 coord) {
-  float f = getMaskColor(coord);
-  highp int index = int(f * 256.0);
-  for (int i = 0; i < 256; i++) {
-    if (index == i) return maskIds[i] == 1;
-  }
-  return false;
-}
-
-bool checkSelection(vec2 coord) {
-  float f = getMaskColor(coord);
-  highp int index = int(f * 256.0);
-  for (int i = 0; i < 256; i++) {
-    if (index == i) return maskIds[i] == 1;
-  }
-  return false;
-}
-
 void main(void)
 {
   float pixelW = 1.0 / brushSize[0];
@@ -2799,11 +2544,11 @@ void main(void)
   float count = 0.0;
   gl_FragColor =  vec4(0, 0, 0, 0);
 
-  if (getBrushColor(vTextureCoord)[3] == 1.0 && checkSelection(vTextureCoord)) {
+  if (getBrushColor(vTextureCoord)[3] == 1.0) {
     for (float i = -MAXDISTANCE; i <= MAXDISTANCE; ++i) {
       for (float j = -MAXDISTANCE; j <= MAXDISTANCE; ++j) {
         vec2 c = vec2(vTextureCoord[0] + i * pixelW,  vTextureCoord[1] + j * pixelH);
-        if (getBrushColor(c)[3] == 1.0 && checkSelection(c)) {
+        if (getBrushColor(c)[3] == 1.0) {
           gl_FragColor += getDepthColor(c);
           count++;
         }
@@ -2817,7 +2562,7 @@ void main(void)
 
   class BrushFilter extends PIXI.Filter {
     constructor(alpha = 1.0) {
-      super(null, brushFrag, { uAlpha: 1, maskMap: PIXI.Texture.EMPTY, maskIds: new Array(256) });
+      super(null, brushFrag, { uAlpha: 1 });
       this.alpha = alpha;
     }
     get alpha() {
@@ -2825,18 +2570,6 @@ void main(void)
     }
     set alpha(value) {
       this.uniforms.uAlpha = value;
-    }
-    get maskMap() {
-      return this.uniforms.maskMap;
-    }
-    set maskMap(value) {
-      this.uniforms.maskMap = value;
-    }
-    get maskIds() {
-      return this.uniforms.maskIds;
-    }
-    set maskIds(value) {
-      this.uniforms.maskIds = value;
     }
     get brushSize() {
       return this.uniforms.brushSize;
@@ -2864,35 +2597,13 @@ varying vec2 vTextureCoord;
 uniform sampler2D uSampler;
 uniform float uAlpha;
 
-uniform sampler2D maskMap;
-uniform int maskIds[256];
-
 uniform vec2 brushSize;
 uniform vec2 brushPos;
 uniform vec2 canvasSize;
 
-
-float getMaskColor(vec2 coord)
-{
-  return (texture2D(maskMap, (coord * brushSize + brushPos) / canvasSize) * uAlpha)[1];
-}
-
-bool checkSelection(vec2 coord) {
-  float f = getMaskColor(coord);
-  highp int index = int(f * 256.0);
-  for (int i = 0; i < 256; i++) {
-    if (index == i) return maskIds[i] == 1;
-  }
-  return false;
-}
-
 void main(void)
 {
-  if (checkSelection(vTextureCoord)) {
-    gl_FragColor = texture2D(uSampler, vTextureCoord) * uAlpha;
-  } else {
-    gl_FragColor =  vec4(0, 0, 0, 0);
-  }
+  gl_FragColor = texture2D(uSampler, vTextureCoord) * uAlpha;
 }
 `;
 
@@ -2923,11 +2634,6 @@ uniform sampler2D displacementMap;
 uniform sampler2D jiggleMap;
 uniform int jiggleMapMode;
 
-uniform sampler2D maskMap;
-uniform int selectedMaskId;
-uniform float maskColors[768]; // 3 channels (RGB) * 256
-uniform int maskMapMode;
-
 uniform float textureScale;
 uniform vec2 textureSize;
 uniform float textureWidth;
@@ -2940,7 +2646,8 @@ uniform vec4 filterArea;
 uniform vec4 filterClamp;
 
 uniform float quality;
-
+uniform float skipRadius;
+uniform vec2 depthRange;
 
 varying vec2 vTextureCoord;
 varying vec4 vColor;
@@ -2949,131 +2656,6 @@ uniform vec2 mapDimensions;
 uniform float scale;
 uniform float focus;
 
-
-vec2 mapPan(vec2 coord)
-{
-    return vec2((coord[0]  + pan[0] / textureWidth / textureScale) / zoom,
-                (coord[1] + pan[1] / textureHeight / textureScale) / zoom);
-}
-
-vec2 mapCoord2(vec2 coord)
-{
-    return vec2(coord[0] * frameWidth / textureWidth / textureScale,
-                coord[1] * frameHeight / textureHeight / textureScale);
-}
-
-
-vec2 textureDiffuseCoor(vec2 coord)
-{
-    vec2 c = coord;
-    vec2 scale = textureSize * ( min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]) );
-
-    c -= 0.5;                   // Normalize
-    c = c * canvasSize + pan;   // Convert to pixel count, where origin is the center
-    c /= scale;
-
-    c /= zoom;
-    c += 0.5;                   // Unnormalize
-
-    return c;
-}
-
-vec4 textureDiffuseNoBg(vec2 coord)
-{
-    vec2 c = textureDiffuseCoor(coord);
-
-    if (c[0] <= 0.0 || c[0] >= 1.0 || c[1] <= 0.0 || c[1] >= 1.0)
-    {
-        return vec4(0.0);
-    }
-    else
-    {
-        return texture2D(baseMap, c);
-    }
-}
-
-
-vec4 textureDiffuse(vec2 coord)
-{
-    vec4 withoutBg = textureDiffuseNoBg(coord);
-
-    if (alphaOnly == 1)
-    {
-        return withoutBg;
-    }
-
-    return withoutBg * withoutBg[3] + vec4(0.5, 0.5, 1.0, 1.0) * (1.0 - withoutBg[3]);
-}
-
-vec4 textureDepth(vec2 coord)
-{
-    vec2 c = coord;
-
-    vec2 scale = textureSize * ( min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]) );
-
-    c -= 0.5;                   // Normalize
-    c = c * canvasSize + pan;   // Convert to pixel count, where origin is the center
-    c /= scale;
-
-    c /= zoom;
-    c += 0.5;                   // Unnormalize
-
-
-    if (c[0] <= 0.0 || c[0] >= 1.0 || c[1] <= 0.0 || c[1] >= 1.0)
-    {
-        return vec4(0.0, 0.0, 0.0, 0.0);
-    }
-    return texture2D(displacementMap, c);
-}
-
-// Depth is stored as 16 bits split across R (high byte) and G (low byte):
-// v16 = R*256 + G, normalised back to 0..1.  R alone is still the coarse
-// 8-bit map, so older assets keep working.
-float textureDepth16(vec2 coord)
-{
-    vec4 d = textureDepth(coord);
-    return (d.r * 256.0 + d.g) / 257.0;
-}
-
-float sampleNormalDepth(vec2 coord, float fallback)
-{
-    if (textureDiffuseNoBg(coord).a < 0.5)
-    {
-        return fallback;
-    }
-    float d = textureDepth16(coord);
-    if (d <= 0.001 || abs(d - fallback) > 0.015)
-    {
-        return fallback;
-    }
-    return d;
-}
-
-vec4 normal(vec2 coord)
-{
-    if (textureDiffuseNoBg(coord)[3] < 1.0)
-    {
-        return vec4(0.5, 0.5, 1.0, 1.0);
-    }
-
-    float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
-    vec2 lineW = vec2(0.0005 * fit * zoom, 0.0);
-    vec2 lineH = vec2(0.0, 0.0005 * fit * zoom);
-
-    float centerD = textureDepth16(coord);
-    float leftD = sampleNormalDepth(coord - lineW, centerD);
-    float rightD = sampleNormalDepth(coord + lineW, centerD);
-    float upD = sampleNormalDepth(coord - lineH, centerD);
-    float downD = sampleNormalDepth(coord + lineH, centerD);
-
-    return vec4(0.5, 0.5, 1.0, 1.0) + vec4(leftD - rightD, upD - downD, 0.0, 0.0) * 100.0;
-}
-
-vec4 normalMixed(vec2 coord)
-{
-    return textureDiffuse(coord)  - vec4(0.5, 0.5, 1.0, 1.0) + normal(coord);
-}
-
 const float dmin = 0.0;
 const float dmax = 1.0;
 
@@ -3081,53 +2663,120 @@ const float dmax = 1.0;
 #define MAXOFFSETLENGTH 1.41421356
 // 10 * 1.1
 #define MAXZOOM 11.0
+#define MAXITERS 256
 
-#define MAXSTEPS 600.0
-
-
-float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
-float steps = min(600.0, max(MAXSTEPS *length(offset  / fit), 30.0)) * quality;
-
-float samplePomDepth(vec2 p)
+vec2 textureDiffuseCoor(vec2 coord)
 {
-    // Only treat truly transparent pixels (alpha == 0) as empty space; keeping
-    // semi-transparent anti-aliased edge pixels (0 < a < 0.5) at their depth
-    // prevents them from detaching and rendering as a flat outline at depth 0.
-    // Raw heightfield is kept for displayMode == 3 (cursor offset lookup).
-    if (displayMode != 3 && textureDiffuseNoBg(p).a <= 0.004)
-    {
-        return dmin;
-    }
-    return clamp(textureDepth16(p), dmin, dmax);
+    vec2 sc = textureSize * min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
+    return ((coord - 0.5) * canvasSize + pan) / (sc * zoom) + 0.5;
 }
 
-vec4 sampleDisplayColor(vec2 coord, bool skipNormal)
+vec4 textureDiffuseNoBgUv(vec2 c)
 {
-    if (displayMode == 0)
+    if (c.x <= 0.0 || c.x >= 1.0 || c.y <= 0.0 || c.y >= 1.0)
     {
-        return textureDiffuseNoBg(coord);
+        return vec4(0.0);
     }
+    return texture2D(baseMap, c);
+}
+
+// Depth is stored as 16 bits split across R (high byte) and G (low byte):
+// v16 = R*256 + G, normalised back to 0..1.
+float sampleDepthUv(vec2 c)
+{
+    if (c.x <= 0.0 || c.x >= 1.0 || c.y <= 0.0 || c.y >= 1.0)
+    {
+        return 0.0;
+    }
+    vec4 d = texture2D(displacementMap, c);
+    return clamp((d.r * 256.0 + d.g) / 257.0, dmin, dmax);
+}
+
+// Returns vec2(exactDepth16, conservativeBlockMax) in a single texture read.
+vec2 sampleDepthAndMaxUv(vec2 c)
+{
+    if (c.x <= 0.0 || c.x >= 1.0 || c.y <= 0.0 || c.y >= 1.0)
+    {
+        return vec2(0.0, 1.0);
+    }
+    vec4 d = texture2D(displacementMap, c);
+    return vec2(clamp((d.r * 256.0 + d.g) / 257.0, dmin, dmax), d.b);
+}
+
+float refineCliffDepthUv(vec2 uvStart, vec2 uvDelta, float t0, float t1)
+{
+    float d0 = 1.0 - t0;
+    float d1 = 1.0 - t1;
+    for (int j = 0; j < 5; ++j)
+    {
+        float tm = 0.5 * (t0 + t1);
+        float dm = 0.5 * (d0 + d1);
+        if (dm > sampleDepthUv(uvStart - tm * uvDelta))
+        {
+            t0 = tm;
+            d0 = dm;
+        }
+        else
+        {
+            t1 = tm;
+            d1 = dm;
+        }
+    }
+    return 0.5 * (d0 + d1);
+}
+
+float sampleNormalDepthUv(vec2 c, float fallback)
+{
+    float d = sampleDepthUv(c);
+    if (d <= 0.001 || abs(d - fallback) > 0.015)
+    {
+        return fallback;
+    }
+    return d;
+}
+
+vec4 normalUv(vec2 c)
+{
+    if (textureDiffuseNoBgUv(c).a < 1.0)
+    {
+        return vec4(0.5, 0.5, 1.0, 1.0);
+    }
+
+    vec2 lineW = vec2(0.0005 * canvasSize.x / textureSize.x, 0.0);
+    vec2 lineH = vec2(0.0, 0.0005 * canvasSize.y / textureSize.y);
+
+    float centerD = sampleDepthUv(c);
+    float leftD = sampleNormalDepthUv(c - lineW, centerD);
+    float rightD = sampleNormalDepthUv(c + lineW, centerD);
+    float upD = sampleNormalDepthUv(c - lineH, centerD);
+    float downD = sampleNormalDepthUv(c + lineH, centerD);
+
+    return vec4(0.5, 0.5, 1.0, 1.0) + vec4(leftD - rightD, upD - downD, 0.0, 0.0) * 100.0;
+}
+
+vec4 sampleDisplayColorUv(vec2 c, bool skipNormal)
+{
+    vec4 base = textureDiffuseNoBgUv(c);
     if (displayMode == 1)
     {
-        vec4 n = normal(coord);
-        n.a = textureDiffuseNoBg(coord).a;
+        vec4 n = normalUv(c);
+        n.a = base.a;
         return n;
     }
     if (displayMode == 2 && !skipNormal)
     {
-        vec4 base = textureDiffuseNoBg(coord);
-        vec4 n = normal(coord);
+        vec4 n = normalUv(c);
         return vec4(base.rgb - vec3(0.5, 0.5, 1.0) + n.rgb, base.a);
     }
-    return textureDiffuseNoBg(coord);
+    return base;
 }
 
-vec4 applyEditorOverlays(vec4 col, vec2 coord)
+vec4 applyEditorOverlaysUv(vec4 col, vec2 c)
 {
     vec4 outColor = col;
     if (jiggleMapMode == 1)
     {
-        float jiggleStr = texture2D(jiggleMap, textureDiffuseCoor(coord))[2];
+        float jiggleStr = texture2D(jiggleMap, c).b;
         if (jiggleStr != 0.0)
         {
             outColor[0] /= 2.0;
@@ -3137,161 +2786,223 @@ vec4 applyEditorOverlays(vec4 col, vec2 coord)
         }
     }
 
-    if (maskMapMode == 1)
-    {
-        float maskId = texture2D(maskMap, textureDiffuseCoor(coord))[1];
-        int j = int(1. * floor(maskId * 256.0 + 0.5));
-
-        for (int i = 0; i < 256; i++)
-        {
-            if (i == j && selectedMaskId != i)
-            {
-                vec4 maskCol = vec4(maskColors[3 * i], maskColors[3 * i + 1], maskColors[3 * i + 2], 1.);
-                outColor = outColor * 0.33 + maskCol * 0.64;
-            }
-        }
-    }
     return outColor;
 }
 
 void main(void)
 {
+    vec2 posUv = textureDiffuseCoor(vTextureCoord);
+    float offLen = length(offset);
+
+    if (offLen < 0.0005)
+    {
+        if (displayMode == 3)
+        {
+            gl_FragColor = vec4(0.5, 0.5, 0.5, 0.5);
+            return;
+        }
+        vec4 col = applyEditorOverlaysUv(sampleDisplayColorUv(posUv, false), posUv);
+        if (alphaOnly == 1)
+        {
+            gl_FragColor = vec4(col.rgb * col.a, col.a);
+        }
+        else
+        {
+            gl_FragColor = vec4(col.rgb * col.a + vec3(0.5, 0.5, 1.0) * (1.0 - col.a), 1.0);
+        }
+        return;
+    }
+
+    float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
     vec2 scale2 = scale * vec2(textureHeight / frameWidth,
-                              textureWidth / frameHeight )
-                  * vec2(1, -1);
-    mat2 baseVector =
-        mat2(vec2((0.5 - focus) * (offset * zoom * fit) - (offset * zoom * fit) / 2.0) * scale2,
-            vec2((0.5 - focus) * (offset * zoom * fit) + (offset * zoom * fit) / 2.0) * scale2);
+                              textureWidth / frameHeight)
+                  * vec2(1.0, -1.0);
+    vec2 offZF = offset * zoom * fit;
+    vec2 vec0 = ((0.5 - focus) * offZF - offZF * 0.5) * scale2;
+    vec2 vec1 = ((0.5 - focus) * offZF + offZF * 0.5) * scale2;
 
+    vec2 coordToUvScale = canvasSize / (textureSize * fit * zoom);
+    vec2 uvStart = posUv + vec1 * coordToUvScale;
+    vec2 uvDelta = (vec1 - vec0) * coordToUvScale;
 
-    vec2 pos = (vTextureCoord);
-    mat2 vector = baseVector;
+    vec2 invD = vec2(
+        abs(uvDelta.x) > 1e-6 ? (-1.0 / uvDelta.x) : 1e6,
+        abs(uvDelta.y) > 1e-6 ? (-1.0 / uvDelta.y) : 1e6
+    );
+    vec2 t0 = (vec2(0.0) - uvStart) * invD;
+    vec2 t1 = (vec2(1.0) - uvStart) * invD;
+    vec2 tMinV = min(t0, t1);
+    vec2 tMaxV = max(t0, t1);
+    float tEnter = max(0.0, max(tMinV.x, tMinV.y));
+    float tExit = min(1.0, min(tMaxV.x, tMaxV.y));
 
-    float dstep = 1.0 / (steps - 1.0);
-    vec2 vstep = (vector[1] - vector[0]) / vec2((steps - 1.0));
+    vec2 rayTex = uvDelta * textureSize;
+    float rayTexLen = length(rayTex);
+    float targetTexStep = max(1.5, 0.9 / max(fit * zoom, 0.25));
+    float fineSteps = min(skipRadius > 0.5 ? 400.0 : float(MAXITERS), max(rayTexLen / targetTexStep, 24.0)) * quality;
+    float dstep = 1.0 / max(fineSteps - 1.0, 1.0);
 
-    vec2 texelInCoord = vec2(fit * zoom) / max(canvasSize, vec2(1.0));
-    vec2 vstepTex = vstep / max(texelInCoord, vec2(0.000001));
-    float texelStep = length(vstepTex);
-    float tiltFactor = smoothstep(0.02, 0.45, length(offset));
-    vec2 backDirTex = texelStep > 0.0001 ? (vstepTex / texelStep) : vec2(0.0, 1.0);
+    float dRangeMin = depthRange.y > 0.001 ? depthRange.x : 0.0;
+    float dRangeMax = depthRange.y > 0.001 ? depthRange.y : 1.0;
+    tEnter = max(tEnter, max(0.0, 1.0 - dRangeMax - 0.005));
+    tExit = min(tExit, min(1.0, 1.0 - dRangeMin + dstep * 2.0 + 0.01));
 
-    vec2 posSumLast = pos + vector[1];
-    vec2 posSumPrev = posSumLast;
-    vec2 posSum = posSumLast;
+    if (displayMode != 3 && tEnter > tExit)
+    {
+        gl_FragColor = (alphaOnly == 1) ? vec4(0.0) : vec4(0.5, 0.5, 1.0, 1.0);
+        return;
+    }
+
+    float spanT = max(tExit - tEnter, 0.0001);
+    dstep = max(dstep, spanT / float(MAXITERS - 3));
+    float texelStep = rayTexLen * dstep;
+    float tiltFactor = smoothstep(0.02, 0.45, offLen);
+    vec2 invTexSize = 1.0 / max(textureSize, vec2(1.0));
+    vec2 backDirUv = (rayTexLen > 0.0001 ? (rayTex / rayTexLen) : vec2(0.0, 1.0)) * invTexSize;
+
+    float t = tEnter;
+    float maxAxisTex = max(abs(rayTex.x), abs(rayTex.y));
+    float maxJumpT = (skipRadius > 0.5 && maxAxisTex > 0.5) ? (skipRadius / maxAxisTex) : 0.0;
+
+    float tLast = t;
+    float tPrev = t;
+    float tHit = t;
 
     float weigth = 1.0;
-    float dpos = 1.0;
-    float dposLast = 1.0;
+    float dpos = 1.0 - t;
+    float dposLast = dpos;
 
     float depthLast = dmin;
     float depthPrev = dmin;
     float depthHit = dmin;
     bool hit = false;
     bool wasAbove = true;
+    bool justSkipped = false;
     float cliffThickness = dstep * 1.5;
 
     int cliffCount = 0;
-    vec2 cliffCoord0 = vec2(0.0);
+    float cliffT0 = 0.0;
     float cliffAlpha0 = 0.0;
-    vec2 cliffCoord1 = vec2(0.0);
+    float cliffT1 = 0.0;
     float cliffAlpha1 = 0.0;
 
-    // GLSL ES 1.00 requires a constant loop bound.  Use MAXSTEPS (600) and
-    // break early once the ray has marched the computed number of steps or
-    // hit the surface.
-    for (int i = 0; i < int(MAXSTEPS); ++i)
+    // GLSL ES 1.00 requires a constant loop bound without continue statements
+    // in deeply nested branches (ANGLE/D3D11 fxc miscompiles continue+flag).
+    for (int iter = 0; iter < MAXITERS; ++iter)
     {
-        if (float(i) >= steps) break;
-        vec2 vpos = pos + vector[1] - float(i) * vstep;
-        dpos = 1.0 - float(i) * dstep;
-        float depth = samplePomDepth(vpos);
+        if (t > tExit + 0.0001) break;
+        bool atEnd = (t >= tExit - 0.0001);
+        vec2 vpos = uvStart - t * uvDelta;
+        dpos = 1.0 - t;
+        vec2 dm = sampleDepthAndMaxUv(vpos);
+        float depth = dm.x;
 
-        if (dpos > depth)
+        float dtSkip = min(maxJumpT, dpos - (dm.y + 0.005));
+        if (wasAbove && maxJumpT > dstep && dtSkip > dstep * 1.5)
         {
-            if (!wasAbove)
+            tPrev = t;
+            depthPrev = depth;
+            tLast = t;
+            depthLast = depth;
+            dposLast = dpos;
+            justSkipped = true;
+            t += dtSkip;
+        }
+        else if (dpos > depth)
+        {
+            if (!wasAbove || justSkipped)
             {
-                posSumPrev = vpos;
+                tPrev = t;
                 depthPrev = depth;
             }
             else
             {
-                posSumPrev = posSumLast;
+                tPrev = tLast;
                 depthPrev = depthLast;
             }
             wasAbove = true;
-            posSumLast = vpos;
+            justSkipped = false;
+            tLast = t;
             depthLast = depth;
             dposLast = dpos;
+            t += dstep;
         }
         else if (wasAbove)
         {
-            // Reject vertical silhouette cliffs entered from transparent space
-            // below the foreground surface so the 1 px outline does not smear
-            // across the background.
+            bool passed = false;
+
             if (displayMode != 3 && depthLast <= 0.001 && (depth - dpos) > cliffThickness)
             {
                 wasAbove = false;
-                continue;
+                passed = true;
             }
 
-            // Treat extreme internal depth cliffs as a semi-transparent layer
-            // sampled from the background side and continue tracing the ray
-            // behind the foreground surface.
-            if (displayMode != 3 && depthLast > 0.001 && cliffCount < 2 && tiltFactor > 0.001)
+            if (!passed && displayMode != 3 && depthLast > 0.001 && cliffCount < 2 && tiltFactor > 0.001)
             {
-                bool midCliffStep = (depthPrev > 0.001) && ((depthLast - depthPrev) > 0.025);
+                bool midCliffStep = (depthPrev > 0.001) && ((depthLast - depthPrev) > 0.025) && ((depth - depthLast) > 0.015);
                 float floorDepth = midCliffStep ? depthPrev : depthLast;
-                vec2 cliffCenter = midCliffStep ? posSumPrev : posSumLast;
+                float cliffT = midCliffStep ? tPrev : tLast;
 
                 if ((depth - floorDepth) > 0.015)
                 {
-                    float aheadDepth = max(depth, samplePomDepth(vpos - backDirTex * texelInCoord * 2.5));
+                    float aheadDepth = max(depth, sampleDepthUv(vpos - backDirUv * 2.5));
                     float cliffJump = aheadDepth - floorDepth;
                     float cliffSpan = (midCliffStep ? texelStep : 0.0) + max(texelStep, 1.0) + 2.5;
                     float cliffSlope = cliffJump / cliffSpan;
                     float cliffSeverity = tiltFactor * smoothstep(0.05, 0.16, cliffJump) * smoothstep(0.02, 0.055, cliffSlope);
-                    float aboveBottom = max(dposLast - floorDepth, 0.0);
-                    float fadeSpan = clamp(cliffJump, 0.06, 0.26);
-                    float tFade = clamp(aboveBottom / fadeSpan, 0.0, 1.0);
-                    float oneMinusT = 1.0 - tFade;
-                    float cliffFade = oneMinusT * oneMinusT * oneMinusT; // 1.0 at base, 0.5 at t=0.206, 0.0 at t=1.0
-                    float layerAlpha = mix(1.0, cliffFade, cliffSeverity);
-
-                    if (layerAlpha < 0.99)
+                    float dCross = refineCliffDepthUv(uvStart, uvDelta, tLast, t);
+                    bool hitWall = (dCross < depth - 0.003) || ((aheadDepth - depth) > 0.05 && (aheadDepth - dCross) > 0.05);
+                    if (hitWall)
                     {
-                        if (layerAlpha > 0.005)
+                        float aboveBottom = max(dCross - floorDepth, 0.0);
+                        float fadeSpan = clamp(cliffJump, 0.06, 0.26);
+                        float tFade = clamp(aboveBottom / fadeSpan, 0.0, 1.0);
+                        float oneMinusT = 1.0 - tFade;
+                        float cliffFade = oneMinusT * oneMinusT * oneMinusT;
+                        float layerAlpha = mix(1.0, cliffFade, cliffSeverity);
+
+                        if (layerAlpha < 0.99)
                         {
-                            if (cliffCount == 0)
+                            if (layerAlpha > 0.005)
                             {
-                                cliffCoord0 = cliffCenter;
-                                cliffAlpha0 = layerAlpha;
+                                if (cliffCount == 0)
+                                {
+                                    cliffT0 = cliffT;
+                                    cliffAlpha0 = layerAlpha;
+                                }
+                                else
+                                {
+                                    cliffT1 = cliffT;
+                                    cliffAlpha1 = layerAlpha;
+                                }
+                                cliffCount++;
                             }
-                            else
-                            {
-                                cliffCoord1 = cliffCenter;
-                                cliffAlpha1 = layerAlpha;
-                            }
-                            cliffCount++;
+                            wasAbove = false;
+                            passed = true;
                         }
-                        wasAbove = false;
-                        continue;
                     }
                 }
             }
 
-            posSum = vpos;
-            depthHit = depth;
-            weigth = (depth - dposLast) / dstep;
-            hit = true;
-            break;
+            if (!passed)
+            {
+                tHit = t;
+                depthHit = depth;
+                weigth = (depth - dposLast) / dstep;
+                hit = true;
+                break;
+            }
+            t += dstep * 2.0;
         }
-    };
+        else
+        {
+            t += dstep * 2.0;
+        }
+        if (!atEnd && t > tExit) t = tExit;
+    }
 
     bool validHit = hit && depthHit > 0.001;
 
-    // Never draw a miss or a hit on the depth == 0 background floor (prevents
-    // stray semi-transparent outline pixels from appearing flattened at z = 0).
     if (!validHit && cliffCount == 0 && displayMode != 3)
     {
         if (alphaOnly == 1)
@@ -3305,41 +3016,41 @@ void main(void)
         return;
     }
 
-    vec2 coord = posSum;
+    float tCoord = tHit;
     if (displayMode == 3 || validHit)
     {
         if (pomMode == 2)
         {
             if (depthLast > 0.001 && (depthHit - dpos) > dstep * 2.5)
             {
-                // Internal steep depth cliff: sample the farther/background side
-                // instead of stretching the closer foreground outline across it.
-                coord = posSumLast;
+                tCoord = tLast;
             }
             else if (depthLast <= 0.001)
             {
-                coord = posSum;
+                tCoord = tHit;
             }
             else
             {
                 float before = max(dposLast - depthLast, 0.0);
                 float after = max(depthHit - dpos, 0.0);
                 float denom = before + after;
-                float t = denom > 0.000001 ? clamp(before / denom, 0.0, 1.0) : 0.5;
-                coord = mix(posSumLast, posSum, t);
+                float frac = denom > 0.000001 ? clamp(before / denom, 0.0, 1.0) : 0.5;
+                tCoord = mix(tLast, tHit, frac);
             }
         }
         else
         {
             float maxOvershoot = (pomMode == 1) ? 1.5 : 3.0;
             float overshoot = clamp(weigth * 0.5 + 0.5, 0.0, maxOvershoot);
-            coord = (posSum - posSumLast) * -overshoot + posSum;
+            tCoord = tHit - overshoot * (tHit - tLast);
         }
     }
 
+    vec2 coord = uvStart - tCoord * uvDelta;
+
     if (displayMode == 3)
     {
-        vec2 originCoor = (textureDiffuseCoor(coord) - textureDiffuseCoor(pos)) + 0.5;
+        vec2 originCoor = (coord - posUv) + 0.5;
         gl_FragColor = vec4(
           1. / 256. * floor(originCoor[0] * 256.0 + 0.5),
           1. / 256. * floor(originCoor[1] * 256.0 + 0.5),
@@ -3353,8 +3064,8 @@ void main(void)
 
     if (cliffCount >= 1)
     {
-        vec4 c0 = sampleDisplayColor(cliffCoord0, true);
-        c0 = applyEditorOverlays(c0, cliffCoord0);
+        vec2 cCoord0 = uvStart - cliffT0 * uvDelta;
+        vec4 c0 = applyEditorOverlaysUv(sampleDisplayColorUv(cCoord0, true), cCoord0);
         float a0 = c0.a * cliffAlpha0;
         accum.rgb += transmittance * c0.rgb * a0;
         accum.a += transmittance * a0;
@@ -3363,8 +3074,8 @@ void main(void)
 
     if (cliffCount >= 2 && transmittance > 0.01)
     {
-        vec4 c1 = sampleDisplayColor(cliffCoord1, true);
-        c1 = applyEditorOverlays(c1, cliffCoord1);
+        vec2 cCoord1 = uvStart - cliffT1 * uvDelta;
+        vec4 c1 = applyEditorOverlaysUv(sampleDisplayColorUv(cCoord1, true), cCoord1);
         float a1 = c1.a * cliffAlpha1;
         accum.rgb += transmittance * c1.rgb * a1;
         accum.a += transmittance * a1;
@@ -3373,16 +3084,13 @@ void main(void)
 
     if (validHit && transmittance > 0.001)
     {
-        vec4 surf = sampleDisplayColor(coord, false);
-        surf = applyEditorOverlays(surf, coord);
+        vec4 surf = applyEditorOverlaysUv(sampleDisplayColorUv(coord, false), coord);
         accum.rgb += transmittance * surf.rgb * surf.a;
         accum.a += transmittance * surf.a;
     }
 
     if (alphaOnly == 1)
     {
-        // The layer texture is composited later; accum is already premultiplied
-        // so a simple src + dst * (1 - a) blend works in the composite pass.
         gl_FragColor = accum;
     }
     else
