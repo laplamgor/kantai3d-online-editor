@@ -588,8 +588,8 @@
 
     let needUpdateReverseMapBuffer = true;
 
-    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
-    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
+    PIXI.DepthPerspectiveFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, cameraMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
+    PIXI.DepthPerspectiveOffsetFilter = new PIXI.Filter(null, displacementFrag, { displacementMap: PIXI.Texture.EMPTY, baseMap: PIXI.Texture.EMPTY, alphaOnly: 0, pomMode: 0, cameraMode: 0, skipRadius: 0.0, depthRange: [0.0, 1.0] });
     PIXI.DepthPerspectiveFilter.apply = function (filterManager, input, output) {
       this.uniforms.dimensions = {};
       if (input && input.width && input.height) {
@@ -726,6 +726,7 @@
         this.uniforms.skipRadius = window.displacementFilter.uniforms.skipRadius;
         this.uniforms.baseMap = window.displacementFilter.uniforms.baseMap;
         this.uniforms.displacementMap = window.displacementFilter.uniforms.displacementMap;
+        this.uniforms.cameraMode = window.displacementFilter.uniforms.cameraMode || 0;
       }
       this.uniforms.displayMode = 3;
 
@@ -858,6 +859,7 @@
         alphaOnly: 1,
         displayMode: 2,
         pomMode: 0,
+        cameraMode: 0,
         skipRadius: 0.0,
         depthRange: [0.0, 1.0],
         pan: [0, 0],
@@ -898,6 +900,7 @@
         this.uniforms.quality = g.quality || 1.0;
         this.uniforms.displayMode = g.displayMode;
         this.uniforms.pomMode = g.pomMode !== undefined ? g.pomMode : 0;
+        this.uniforms.cameraMode = g.cameraMode !== undefined ? g.cameraMode : 0;
         this.uniforms.depthRange = layerDepthRange;
         this.uniforms.skipRadius = layerSkipRadius;
 
@@ -2098,6 +2101,11 @@
         const idx = modes.indexOf(u.pomMode);
         u.pomMode = modes[(idx + 1) % modes.length];
         updatePOMIndicator();
+      } else if (key.key === 'v' || key.key === 'V') {
+        const u = window.displacementFilter.uniforms;
+        u.cameraMode = u.cameraMode ? 0 : 1;
+        needUpdateReverseMapBuffer = true;
+        updatePOMIndicator();
       } else if (key.key === ',' && strokes.length != 0 && !isDrawing) {
         redoList.push(strokes.pop());
         redraw();
@@ -2142,8 +2150,9 @@
         1: 'legacy 1.5x',
         2: 'clean'
       };
+      const camName = u.cameraMode ? 'Perspective 3D (V)' : 'Ortho (V)';
       pomIndicator.innerText =
-        'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ')';
+        'POM: ' + u.pomMode + ' (' + (modeNames[u.pomMode] || '?') + ') | Cam: ' + camName;
       pomIndicator.style.visibility = 'visible';
       // Auto-hide after 2 seconds
       if (updatePOMIndicator._timer) clearTimeout(updatePOMIndicator._timer);
@@ -2621,6 +2630,7 @@ uniform int displayMode;
 // POM refinement: 0 = default 3.0x overshoot, 1 = legacy 1.5x overshoot,
 // 2 = secant + internal-cliff back-side.
 uniform int pomMode;
+uniform int cameraMode;
 
 // 0 = replace transparent pixels with the purple editor backdrop (legacy
 // single-layer view).  1 = keep the layer's own alpha so layers can be
@@ -2703,7 +2713,28 @@ vec2 sampleDepthAndMaxUv(vec2 c)
     return vec2(clamp((d.r * 256.0 + d.g) / 257.0, dmin, dmax), d.b);
 }
 
-float refineCliffDepthUv(vec2 uvStart, vec2 uvDelta, float t0, float t1)
+vec2 evalRayUv(vec2 pStart, vec2 pDelta, float wStart, float wDelta, float t)
+{
+    return (pStart - t * pDelta) / (wStart - t * wDelta) + 0.5;
+}
+
+void clipHalfSpace(float a, float b, inout float tEnter, inout float tExit)
+{
+    if (b > 1e-6)
+    {
+        tExit = min(tExit, a / b);
+    }
+    else if (b < -1e-6)
+    {
+        tEnter = max(tEnter, a / b);
+    }
+    else if (a < 0.0)
+    {
+        tEnter = 2.0;
+    }
+}
+
+float refineCliffDepthUv(vec2 pStart, vec2 pDelta, float wStart, float wDelta, float t0, float t1)
 {
     float d0 = 1.0 - t0;
     float d1 = 1.0 - t1;
@@ -2711,7 +2742,7 @@ float refineCliffDepthUv(vec2 uvStart, vec2 uvDelta, float t0, float t1)
     {
         float tm = 0.5 * (t0 + t1);
         float dm = 0.5 * (d0 + d1);
-        if (dm > sampleDepthUv(uvStart - tm * uvDelta))
+        if (dm > sampleDepthUv(evalRayUv(pStart, pDelta, wStart, wDelta, tm)))
         {
             t0 = tm;
             d0 = dm;
@@ -2814,29 +2845,71 @@ void main(void)
     }
 
     float fit = min(canvasSize[0] / textureSize[0], canvasSize[1] / textureSize[1]);
-    vec2 scale2 = scale * vec2(textureHeight / frameWidth,
-                              textureWidth / frameHeight)
-                  * vec2(1.0, -1.0);
-    vec2 offZF = offset * zoom * fit;
-    vec2 vec0 = ((0.5 - focus) * offZF - offZF * 0.5) * scale2;
-    vec2 vec1 = ((0.5 - focus) * offZF + offZF * 0.5) * scale2;
+    vec2 pStart;
+    vec2 pDelta;
+    float wStart;
+    float wDelta;
+    if (cameraMode == 1)
+    {
+        vec2 imgScale = textureSize / max(textureSize.x, textureSize.y);
+        vec2 pScreen = (posUv - 0.5) * imgScale;
+        float yaw = offset.x * 1.15;
+        float pitch = offset.y * 1.15;
+        float zScale = 3.0 * scale;
+        float zFront = (1.0 - focus) * zScale;
+        float zBack  = -focus * zScale;
+        float perspK = min(0.45, 0.55 / max(zFront, 0.01));
 
-    vec2 coordToUvScale = canvasSize / (textureSize * fit * zoom);
-    vec2 uvStart = posUv + vec1 * coordToUvScale;
-    vec2 uvDelta = (vec1 - vec0) * coordToUvScale;
+        float cy = cos(yaw), sy = sin(yaw);
+        float cx = cos(pitch), sx = sin(pitch);
+        vec3 right   = vec3(cy, 0.0, -sy);
+        vec3 down    = vec3(sy * sx, cx, cy * sx);
+        vec3 forward = vec3(-sy * cx, sx, -cy * cx);
 
-    vec2 invD = vec2(
-        abs(uvDelta.x) > 1e-6 ? (-1.0 / uvDelta.x) : 1e6,
-        abs(uvDelta.y) > 1e-6 ? (-1.0 / uvDelta.y) : 1e6
-    );
-    vec2 t0 = (vec2(0.0) - uvStart) * invD;
-    vec2 t1 = (vec2(1.0) - uvStart) * invD;
-    vec2 tMinV = min(t0, t1);
-    vec2 tMaxV = max(t0, t1);
-    float tEnter = max(0.0, max(tMinV.x, tMinV.y));
-    float tExit = min(1.0, min(tMaxV.x, tMaxV.y));
+        vec3 rayO = pScreen.x * right + pScreen.y * down;
+        vec3 rayD = (perspK * pScreen.x) * right + (perspK * pScreen.y) * down + forward;
+        float dz = min(rayD.z, -0.05);
 
-    vec2 rayTex = uvDelta * textureSize;
+        float lamFront = (zFront - rayO.z) / dz;
+        float lamBack  = (zBack - rayO.z) / dz;
+
+        pStart = (rayO.xy + lamFront * rayD.xy) / imgScale;
+        vec2 pEnd = (rayO.xy + lamBack * rayD.xy) / imgScale;
+        pDelta = pStart - pEnd;
+        wStart = 1.0 - perspK * zFront;
+        float wEnd = 1.0 - perspK * zBack;
+        wDelta = wStart - wEnd;
+    }
+    else
+    {
+        vec2 scale2 = scale * vec2(textureHeight / frameWidth,
+                                  textureWidth / frameHeight)
+                      * vec2(1.0, -1.0);
+        vec2 offZF = offset * zoom * fit;
+        vec2 vec0 = ((0.5 - focus) * offZF - offZF * 0.5) * scale2;
+        vec2 vec1 = ((0.5 - focus) * offZF + offZF * 0.5) * scale2;
+
+        vec2 coordToUvScale = canvasSize / (textureSize * fit * zoom);
+        pStart = posUv + vec1 * coordToUvScale - 0.5;
+        pDelta = (vec1 - vec0) * coordToUvScale;
+        wStart = 1.0;
+        wDelta = 0.0;
+    }
+
+    float tEnter = 0.0;
+    float tExit = 1.0;
+    vec2 aMin = pStart + 0.5 * wStart;
+    vec2 bMin = pDelta + 0.5 * wDelta;
+    vec2 aMax = 0.5 * wStart - pStart;
+    vec2 bMax = 0.5 * wDelta - pDelta;
+    clipHalfSpace(aMin.x, bMin.x, tEnter, tExit);
+    clipHalfSpace(aMin.y, bMin.y, tEnter, tExit);
+    clipHalfSpace(aMax.x, bMax.x, tEnter, tExit);
+    clipHalfSpace(aMax.y, bMax.y, tEnter, tExit);
+
+    float wMin = max(min(wStart, wStart - wDelta), 0.1);
+    vec2 uvDerivNum = pDelta * wStart - pStart * wDelta;
+    vec2 rayTex = (uvDerivNum / (wMin * wMin)) * textureSize;
     float rayTexLen = length(rayTex);
     float targetTexStep = max(1.5, 0.9 / max(fit * zoom, 0.25));
     float fineSteps = min(skipRadius > 0.5 ? 400.0 : float(MAXITERS), max(rayTexLen / targetTexStep, 24.0)) * quality;
@@ -2856,7 +2929,7 @@ void main(void)
     float spanT = max(tExit - tEnter, 0.0001);
     dstep = max(dstep, spanT / float(MAXITERS - 3));
     float texelStep = rayTexLen * dstep;
-    float tiltFactor = smoothstep(0.02, 0.45, offLen);
+    float tiltFactor = smoothstep(0.015, 0.22, offLen);
     vec2 invTexSize = 1.0 / max(textureSize, vec2(1.0));
     vec2 backDirUv = (rayTexLen > 0.0001 ? (rayTex / rayTexLen) : vec2(0.0, 1.0)) * invTexSize;
 
@@ -2892,7 +2965,7 @@ void main(void)
     {
         if (t > tExit + 0.0001) break;
         bool atEnd = (t >= tExit - 0.0001);
-        vec2 vpos = uvStart - t * uvDelta;
+        vec2 vpos = evalRayUv(pStart, pDelta, wStart, wDelta, t);
         dpos = 1.0 - t;
         vec2 dm = sampleDepthAndMaxUv(vpos);
         float depth = dm.x;
@@ -2947,15 +3020,16 @@ void main(void)
                 {
                     float aheadDepth = max(depth, sampleDepthUv(vpos - backDirUv * 2.5));
                     float cliffJump = aheadDepth - floorDepth;
-                    float cliffSpan = (midCliffStep ? texelStep : 0.0) + max(texelStep, 1.0) + 2.5;
-                    float cliffSlope = cliffJump / cliffSpan;
-                    float cliffSeverity = tiltFactor * smoothstep(0.05, 0.16, cliffJump) * smoothstep(0.02, 0.055, cliffSlope);
-                    float dCross = refineCliffDepthUv(uvStart, uvDelta, tLast, t);
-                    bool hitWall = (dCross < depth - 0.003) || ((aheadDepth - depth) > 0.05 && (aheadDepth - dCross) > 0.05);
+                    vec2 vposFloor = evalRayUv(pStart, pDelta, wStart, wDelta, cliffT);
+                    float localSpan = length((vpos - vposFloor) * textureSize) + 2.5;
+                    float cliffSlope = cliffJump / max(localSpan, 1.0);
+                    float cliffSeverity = tiltFactor * smoothstep(0.045, 0.095, cliffJump) * smoothstep(0.004, 0.015, cliffSlope);
+                    float dCross = refineCliffDepthUv(pStart, pDelta, wStart, wDelta, tLast, t);
+                    bool hitWall = (dCross < depth - 0.003) || ((aheadDepth - depth) > 0.045 && (aheadDepth - dCross) > 0.045);
                     if (hitWall)
                     {
                         float aboveBottom = max(dCross - floorDepth, 0.0);
-                        float fadeSpan = clamp(cliffJump, 0.06, 0.26);
+                        float fadeSpan = clamp(cliffJump * 0.75, 0.035, 0.16);
                         float tFade = clamp(aboveBottom / fadeSpan, 0.0, 1.0);
                         float oneMinusT = 1.0 - tFade;
                         float cliffFade = oneMinusT * oneMinusT * oneMinusT;
@@ -3046,7 +3120,7 @@ void main(void)
         }
     }
 
-    vec2 coord = uvStart - tCoord * uvDelta;
+    vec2 coord = evalRayUv(pStart, pDelta, wStart, wDelta, tCoord);
 
     if (displayMode == 3)
     {
@@ -3064,7 +3138,7 @@ void main(void)
 
     if (cliffCount >= 1)
     {
-        vec2 cCoord0 = uvStart - cliffT0 * uvDelta;
+        vec2 cCoord0 = evalRayUv(pStart, pDelta, wStart, wDelta, cliffT0);
         vec4 c0 = applyEditorOverlaysUv(sampleDisplayColorUv(cCoord0, true), cCoord0);
         float a0 = c0.a * cliffAlpha0;
         accum.rgb += transmittance * c0.rgb * a0;
@@ -3074,7 +3148,7 @@ void main(void)
 
     if (cliffCount >= 2 && transmittance > 0.01)
     {
-        vec2 cCoord1 = uvStart - cliffT1 * uvDelta;
+        vec2 cCoord1 = evalRayUv(pStart, pDelta, wStart, wDelta, cliffT1);
         vec4 c1 = applyEditorOverlaysUv(sampleDisplayColorUv(cCoord1, true), cCoord1);
         float a1 = c1.a * cliffAlpha1;
         accum.rgb += transmittance * c1.rgb * a1;
