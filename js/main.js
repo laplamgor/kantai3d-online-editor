@@ -26,6 +26,8 @@
   
     window.damping = [];//1.0 / 8; // 1 2 4 8 16 
     window.springiness = [];//1.0 / 16.0; // 0 2 4 8 16 32 回彈力
+    window.jiggleWeights = [];
+    window.jiggleRestPositions = [];
 
 
     let curOnTexX = 0;
@@ -607,9 +609,9 @@
 
       const hasDepthStrokes = strokes.some(s => !s.isJiggleEditing);
       this.uniforms.depthRange = hasDepthStrokes ? [0.0, 1.0] : activeDepthRange;
-      this.uniforms.skipRadius = hasDepthStrokes ? 0.0 : (window.hasJiggle && isTilting ? 12.0 : activeSkipRadius);
+      this.uniforms.skipRadius = hasDepthStrokes ? 0.0 : (window.hasJiggle && (isTilting || jiggleActive) ? 12.0 : activeSkipRadius);
 
-      if (window.hasJiggle && isTilting && window.jiggledBaseMapMesh) {
+      if (window.hasJiggle && (isTilting || jiggleActive) && window.jiggledBaseMapMesh) {
         var vertices = window.jiggledBaseMapMesh.geometry.buffers[0].data;
         var vertices2 = window.jiggledDepthMapMesh.geometry.buffers[0].data;
 
@@ -632,14 +634,55 @@
 
           let aX, aY;
           if (window.Mx && window.My && window.Mx2 && window.My2 && newMx != -999999 && window.Mx != -999999 && window.Mx2 != -999999) {
-            aX = (window.Mx2 - window.Mx) - (window.Mx - newMx);
-            aY = (window.My2 - window.My) - (window.My - newMy);
+            aX = Math.max(-0.12, Math.min(0.12, (window.Mx2 - window.Mx) - (window.Mx - newMx)));
+            aY = Math.max(-0.12, Math.min(0.12, (window.My2 - window.My) - (window.My - newMy)));
 
             for (var y = 0; y < window.jiggleMeshH; y++) {
               for (var x = 0; x < window.jiggleMeshW; x++) {
-                var m = window.jiggleMovement[y * window.jiggleMeshW + x];
-                window.jiggleForces[y * window.jiggleMeshW + x].x += aX * m * -50;
-                window.jiggleForces[y * window.jiggleMeshW + x].y += aY * m * 50;
+                var idx = y * window.jiggleMeshW + x;
+                var m = window.jiggleMovement[idx];
+                window.jiggleForces[idx].x += aX * m * -90;
+                window.jiggleForces[idx].y += aY * m * 90;
+              }
+            }
+          }
+
+          for (var i = 0; i < window.jigglePositions.length; i++) {
+            if (window.jiggleStaticFlags[i]) continue;
+            var rest = window.jiggleRestPositions[i];
+            if (!rest) continue;
+            var p = window.jigglePositions[i];
+            var f = window.jiggleForces[i];
+            var w = window.jiggleWeights[i] || 0;
+            var kAnchor = 0.045 + (1.0 - w) * 0.08;
+            f.x += (rest.x - p.x) * kAnchor;
+            f.y += (rest.y - p.y) * kAnchor;
+          }
+
+          if (isJiggleDragging && !isNaN(curOnTexX) && !isNaN(curOnTexY)) {
+            var pullX = curOnTexX - jiggleGrabX;
+            var pullY = curOnTexY - jiggleGrabY;
+            var pullLen = Math.hypot(pullX, pullY);
+            if (pullLen > 30.0 && pullLen > 1e-6) {
+              var ps = 30.0 / pullLen;
+              pullX *= ps;
+              pullY *= ps;
+            }
+            var grabRadius2 = 85.0 * 85.0;
+            var grabSigma2 = 2.0 * (85.0 * 0.45) * (85.0 * 0.45);
+            for (var i = 0; i < window.jigglePositions.length; i++) {
+              if (window.jiggleStaticFlags[i]) continue;
+              var rest = window.jiggleRestPositions[i];
+              if (!rest) continue;
+              var dx = rest.x - jiggleGrabX;
+              var dy = rest.y - jiggleGrabY;
+              var d2 = dx * dx + dy * dy;
+              if (d2 < grabRadius2) {
+                var falloff = Math.exp(-d2 / grabSigma2) * (window.jiggleWeights[i] || 0);
+                var pos = window.jigglePositions[i];
+                var f = window.jiggleForces[i];
+                f.x += (rest.x + pullX - pos.x) * 0.28 * falloff;
+                f.y += (rest.y + pullY - pos.y) * 0.28 * falloff;
               }
             }
           }
@@ -662,13 +705,48 @@
             }
           }
 
+          var energy = 0;
           for (var i = 0; i < window.jigglePositions.length; i++) {
             var pos = window.jigglePositions[i];
+            if (!window.jiggleStaticFlags[i] && window.jiggleRestPositions[i]) {
+              var rest = window.jiggleRestPositions[i];
+              var w = window.jiggleWeights[i] || 0;
+              var maxDisp = 28.0 * w;
+              var ox = pos.x - rest.x;
+              var oy = pos.y - rest.y;
+              var dLen = Math.hypot(ox, oy);
+              if (dLen > maxDisp && dLen > 1e-6) {
+                var s = maxDisp / dLen;
+                pos.x = rest.x + ox * s;
+                pos.y = rest.y + oy * s;
+              }
+              var vel = window.jiggleVelocities[i];
+              energy += Math.abs(vel.x) + Math.abs(vel.y) + Math.abs(pos.x - rest.x) + Math.abs(pos.y - rest.y);
+            }
             vertices[i * 2] = Math.min(Math.max(pos.x, 0), baseMap.width);
             vertices[i * 2 + 1] = Math.min(Math.max(pos.y, 0), baseMap.height);
 
             vertices2[i * 2] = vertices[i * 2];
             vertices2[i * 2 + 1] = vertices[i * 2 + 1];
+          }
+
+          if (!isTilting && !isJiggleDragging && energy < 0.05) {
+            for (var i = 0; i < window.jigglePositions.length; i++) {
+              var rest = window.jiggleRestPositions[i];
+              if (rest) {
+                window.jigglePositions[i].x = rest.x;
+                window.jigglePositions[i].y = rest.y;
+                vertices[i * 2] = Math.min(Math.max(rest.x, 0), baseMap.width);
+                vertices[i * 2 + 1] = Math.min(Math.max(rest.y, 0), baseMap.height);
+                vertices2[i * 2] = vertices[i * 2];
+                vertices2[i * 2 + 1] = vertices[i * 2 + 1];
+              }
+              window.jiggleVelocities[i].x = 0;
+              window.jiggleVelocities[i].y = 0;
+              window.jiggleForces[i].x = 0;
+              window.jiggleForces[i].y = 0;
+            }
+            jiggleActive = false;
           }
         }
         window.jiggledBaseMapMesh.geometry.buffers[0].update();
@@ -1127,6 +1205,13 @@
     let isPanning = false;
 
     let isDrawing = false;
+    let activeTabIndex = 0;
+    let jiggleActive = false;
+    let isJiggleDragging = false;
+    let jiggleGrabX = 0;
+    let jiggleGrabY = 0;
+    let prevPokeX = null;
+    let prevPokeY = null;
 
     $('#main-canvas').bind('mousedown', function (event) {
       switch (event.button) {
@@ -1134,6 +1219,7 @@
           tiltX = app.renderer.plugins.interaction.mouse.global.x;
           tiltY = app.renderer.plugins.interaction.mouse.global.y;
           isTilting = true;
+          if (window.hasJiggle) jiggleActive = true;
           break;
         case 1:
           panX = app.renderer.plugins.interaction.mouse.global.x;
@@ -1141,7 +1227,15 @@
           isPanning = true;
           return false;
         case 0:
-          startDrawing();
+          if (activeTabIndex === 0 && window.hasJiggle && !isNaN(curOnTexX) && !isNaN(curOnTexY)) {
+            isJiggleDragging = true;
+            jiggleGrabX = curOnTexX;
+            jiggleGrabY = curOnTexY;
+            jiggleActive = true;
+            applyCursorPokeImpulse(curOnTexX, curOnTexY, 0, 8.0, 65.0);
+          } else {
+            startDrawing();
+          }
           break;
       }
     }
@@ -1162,12 +1256,14 @@
       switch (event.button) {
         case 2:
           isTilting = false;
-          resetJigglePosition();
           break;
         case 1:
           isPanning = false;
           break;
         case 0:
+          if (isJiggleDragging) {
+            isJiggleDragging = false;
+          }
           if (isDrawing) {
             endDrawing();
           }
@@ -1350,6 +1446,27 @@
           mouseY += window.displacementFilter.uniforms.pan[1];
           mouseY = mouseY / scale;
           curOnTexY = mouseY + ((g - 128. + (a - 128.) / 256.) / 256.) * window.displacementFilter.uniforms.textureSize[1] + 0.5;
+
+          if (window.hasJiggle && !isDrawing && !isJiggleDragging && !isNaN(curOnTexX) && !isNaN(curOnTexY)) {
+            if (prevPokeX !== null && prevPokeY !== null) {
+              var vx = curOnTexX - prevPokeX;
+              var vy = curOnTexY - prevPokeY;
+              var speed = Math.hypot(vx, vy);
+              if (speed > 0.5 && speed <= 200.0) {
+                vx = Math.max(-35.0, Math.min(35.0, vx));
+                vy = Math.max(-35.0, Math.min(35.0, vy));
+                applyCursorPokeImpulse(curOnTexX, curOnTexY, vx, vy, 60.0);
+              }
+            }
+            prevPokeX = curOnTexX;
+            prevPokeY = curOnTexY;
+          } else {
+            prevPokeX = null;
+            prevPokeY = null;
+          }
+        } else {
+          prevPokeX = null;
+          prevPokeY = null;
         }
 
         // Update cursor image (skipped while tilting/panning so no texture rebuild stalls)
@@ -1394,7 +1511,7 @@
     window.addEventListener('resize', resize);
 
     function updateCursorImage() {
-      const showCursor = !(isTilting || isPanning) && !isNaN(curOnTexX) && !isNaN(curOnTexY);
+      const showCursor = !(isTilting || isPanning || isJiggleDragging) && !isNaN(curOnTexX) && !isNaN(curOnTexY);
       const cx = showCursor ? Math.round(curOnTexX) : 0;
       const cy = showCursor ? Math.round(curOnTexY) : 0;
       const r = showCursor ? parseFloat(brushSizeSliders[0].value) : 0;
@@ -1993,7 +2110,8 @@
     
     document.getElementById('top-switcher').addEventListener("show", function (e) {
       let old = isJiggleEditing;
-      isJiggleEditing = e.detail[0].index() == 2;
+      activeTabIndex = e.detail[0].index();
+      isJiggleEditing = activeTabIndex == 2;
     });
 
 
@@ -2196,6 +2314,8 @@
 
       window.damping = [];
       window.springiness = [];
+      window.jiggleWeights = [];
+      window.jiggleRestPositions = [];
       
      
       // the jiggle map is loaded from image resource, we can directly get the img data using a virtual canvas
@@ -2256,11 +2376,14 @@
           var b = jmData[subpixelIndex + 2];
           if (b > 0) window.hasJiggle = true;
 
-          window.damping.push(1.0 / (b / 255.0 * 16.0 + 1));
-          window.springiness.push(1.0 / (b / 255.0 * 32.0 + 1));
+          var w = b / 255.0;
+          window.jiggleWeights.push(w);
+          window.jiggleRestPositions.push({ x: window.gridW * x, y: y * window.gridH });
+          window.damping.push(0.08 + (1.0 - w) * 0.14);
+          window.springiness.push(0.18 + (1.0 - w) * 0.25);
 
           window.jiggleStaticFlags.push(b == 0);
-          window.jiggleMovement.push((r - 127.0) / 128.0);
+          window.jiggleMovement.push(w * (0.85 + 0.3 * Math.abs((r - 127.0) / 128.0)));
         }
       }
       
@@ -2278,9 +2401,11 @@
       window.jiggleMovement = [];
       for (var y = 0; y < window.jiggleMeshH; y++) {
         for (var x = 0; x < window.jiggleMeshW; x++) {
+          var idx = y * window.jiggleMeshW + x;
           var subpixelIndex = (Math.min(Math.floor(y * gridH), depthMapTexture.height - 1) * depthMapTexture.width + Math.min(Math.floor(x * window.gridW), depthMapTexture.width - 1)) * 4;
           var r = dmData[subpixelIndex];
-          window.jiggleMovement.push((r - 127.0) / 128.0);
+          var w = (window.jiggleWeights && window.jiggleWeights[idx]) || 0;
+          window.jiggleMovement.push(w * (0.85 + 0.3 * Math.abs((r - 127.0) / 128.0)));
         }
       }
 
@@ -2297,6 +2422,7 @@
       window.jiggleStaticFlags = [];
       window.damping = [];
       window.springiness = [];
+      window.jiggleWeights = [];
       window.hasJiggle = false;
       for (var y = 0; y < window.jiggleMeshH; y++) {
         for (var x = 0; x < window.jiggleMeshW; x++) {
@@ -2304,8 +2430,10 @@
           var b = jmData[subpixelIndex + 2];
           if (b > 0) window.hasJiggle = true;
 
-          window.damping.push(1.0 / (b / 255.0 * 16.0 + 1));
-          window.springiness.push(1.0 / (b / 255.0 * 32.0 + 1));
+          var w = b / 255.0;
+          window.jiggleWeights.push(w);
+          window.damping.push(0.08 + (1.0 - w) * 0.14);
+          window.springiness.push(0.18 + (1.0 - w) * 0.25);
           window.jiggleStaticFlags.push(b == 0);
         }
       }
@@ -2318,6 +2446,7 @@
     }
 
     function resetJigglePosition() {
+      jiggleActive = false;
       window.jigglePositions = [];
       window.jiggleVelocities = [];
       window.jiggleForces = [];
@@ -2336,6 +2465,27 @@
     }
 
 
+
+    function applyCursorPokeImpulse(cx, cy, vx, vy, radius) {
+      if (!window.hasJiggle || !window.jigglePositions || !window.jiggleWeights) return;
+      var r2 = radius * radius;
+      var sigma2 = 2.0 * (radius * 0.45) * (radius * 0.45);
+      for (var i = 0; i < window.jigglePositions.length; i++) {
+        if (window.jiggleStaticFlags[i]) continue;
+        var w = window.jiggleWeights[i] || 0;
+        if (w <= 0) continue;
+        var p = window.jigglePositions[i];
+        var dx = p.x - cx;
+        var dy = p.y - cy;
+        var d2 = dx * dx + dy * dy;
+        if (d2 < r2) {
+          var falloff = Math.exp(-d2 / sigma2) * w;
+          window.jiggleVelocities[i].x += vx * falloff * 0.75;
+          window.jiggleVelocities[i].y += vy * falloff * 0.75;
+          jiggleActive = true;
+        }
+      }
+    }
 
     function resetForce(x, y) {
       window.jiggleForces[y * window.jiggleMeshW + x] = { x: 0, y: 0 };
